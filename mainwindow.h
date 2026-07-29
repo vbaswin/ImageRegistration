@@ -7,15 +7,19 @@
 #include <vtkRenderWindowInteractor.h>
 #include <vtkSmartPointer.h>
 #include <vtkSphereSource.h>
+#include <vtkVolume.h>
+#include <vtkVolumeProperty.h>
 
 #include <QGroupBox>
 #include <QLabel>
 #include <QMainWindow>
 #include <QPushButton>
 #include <QSlider>
+#include <QSpinBox>
 #include <QString>
 #include <memory>
 
+#include "precisionslider.h"
 #include "registerviewmodel.h"
 #include "registration/RegistrationTypes.h"
 #include "vtkFlyingEdges3D.h"
@@ -41,7 +45,7 @@ public:
     void setupUI();
     void setupData();
 public slots:
-    void onSliderChanged(int val);
+    void onRangeShiftChanged(int val);
     void onAutoRegisterClicked(bool checked);
     void onSelectPointsToggled(bool checked);
     void onLoadStlClicked();
@@ -56,6 +60,7 @@ public slots:
     void setStlRegistrationState(vtkMatrix4x4* matrix, bool registered);
 
     void refreshScene(bool resetCameras);
+    void applySuggestedRangeShift();
     void updateRmsDisplay(const ImageRegistration::RmsResult& result);
     void showRmsMessage(const QString& text);
     void updateControlsEnabled();
@@ -68,7 +73,13 @@ public slots:
     QWidget* m_container = nullptr;
     QVTKOpenGLNativeWidget *m_vtkWidget = nullptr;
     QWidget *m_rightControlsWidget = nullptr;
-    QSlider *m_isoSlider = nullptr;
+    PrecisionSlider* m_rangeShiftSlider = nullptr;
+    QSpinBox* m_rangeShiftSpin = nullptr;
+
+    // The two contour values the registration engine extracts its target
+    // surfaces at. Editable because the right value depends on the series.
+    QSpinBox* m_enamelIsoSpin = nullptr;
+    QSpinBox* m_fullJawIsoSpin = nullptr;
     QPushButton *m_autoRegisterBtn = nullptr;
     QPushButton* m_selectPointsBtn = nullptr;
     QPushButton* m_clearSelectPointsBtn = nullptr;
@@ -89,13 +100,9 @@ public slots:
     vtkNew<vtkPolyDataMapper> m_stlMapper;
     vtkNew<vtkActor> m_stlActor;
 
+    // Right-hand view: direct volume rendering of the raw, unfiltered DICOM.
     vtkNew<vtkGPUVolumeRayCastMapper> m_dicomMapper;
     vtkNew<vtkVolume> m_dicomVolume;
 
-    // iso surface
-    vtkNew<vtkActor> m_dicomActor;
-    vtkNew<vtkPolyDataMapper> m_dicomSurfaceMapper;
-
     std::shared_ptr<RegisterViewModel> m_regVM;
-    double m_currentIso = 0;
 };

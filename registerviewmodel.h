@@ -16,10 +16,18 @@ public:
 
  vtkSmartPointer<vtkPolyData> getStlData();
  vtkSmartPointer<vtkImageData> getDicomData();
+ // The volume exactly as it came off the reader - no thresholding, no
+ // smoothing. This is what the right-hand renderer displays.
+ vtkSmartPointer<vtkImageData> getRawDicomData();
  vtkSmartPointer<vtkPolyData> getSurfaceData(double contourValue);
  vtkSmartPointer<vtkPolyData> getRawSurfaceData(double contourValue);
  vtkSmartPointer<vtkVolumeProperty> getVolProps();
  vtkSmartPointer<vtkProperty> getSurfaceProps();
+
+ // Slides the volume transfer functions along the scalar axis so the preset
+ // lines up with series that are not in true Hounsfield units.
+ void setVolumeRangeShift(double shift);
+ double suggestVolumeRangeShift() const;
  void savePoint(std::array<double, 3>, bool);
  ImageRegistration::RmsResult calculateRMS();
  void clearPoints();
@@ -30,7 +38,8 @@ public:
  bool hasStl() const;
  bool hasDicom() const;
 
- ImageRegistration::RegistrationResult performRegistration(double isoValue);
+ ImageRegistration::RegistrationResult performRegistration(double enamelIso,
+                                                          double fullJawIso);
 
 signals:
  void dataLoaded();

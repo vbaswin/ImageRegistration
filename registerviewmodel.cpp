@@ -14,6 +14,11 @@ vtkSmartPointer<vtkImageData> RegisterViewModel::getDicomData()
     return m_dataLoader->getDicomData();
 }
 
+vtkSmartPointer<vtkImageData> RegisterViewModel::getRawDicomData()
+{
+    return m_dataLoader->getDicomDataNoFilter();
+}
+
 vtkSmartPointer<vtkPolyData> RegisterViewModel::getSurfaceData(double contourValue)
 {
     return m_dataLoader->getSurfaceData(contourValue);
@@ -33,8 +38,18 @@ vtkSmartPointer<vtkProperty> RegisterViewModel::getSurfaceProps()
 {
     return m_dataLoader->getSurfaceProps();
 }
+
+void RegisterViewModel::setVolumeRangeShift(double shift)
+{
+    m_dataLoader->setVolumeRangeShift(shift);
+}
+
+double RegisterViewModel::suggestVolumeRangeShift() const
+{
+    return m_dataLoader->suggestVolumeRangeShift();
+}
 ImageRegistration::RegistrationResult RegisterViewModel::performRegistration(
-    double isoValue) {
+    double enamelIso, double fullJawIso) {
     if (!hasStl() || !hasDicom()) {
         ImageRegistration::RegistrationResult guard;
         guard.success = false;
@@ -48,8 +63,8 @@ ImageRegistration::RegistrationResult RegisterViewModel::performRegistration(
     input.targetImage = m_dataLoader->getDicomDataNoFilter();
 
     ImageRegistration::RegistrationSettings settings;
-    settings.enamelIsoValue = isoValue;
-    settings.fullJawIsoValue = 400.0;
+    settings.enamelIsoValue = enamelIso;
+    settings.fullJawIsoValue = fullJawIso;
     settings.thresholdMin = 1800.0;
     settings.thresholdMax = 6000.0;
     settings.imageAlreadyThresholded = false;

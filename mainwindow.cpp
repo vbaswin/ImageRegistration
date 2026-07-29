@@ -12,6 +12,7 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStringList>
 #include <QVBoxLayout>
 
@@ -23,7 +24,15 @@ MainWindow::MainWindow(std::shared_ptr<RegisterViewModel> rVM, QWidget *parent)
     setupUI();
     setupData();
 
-    connect(m_isoSlider, &QSlider::valueChanged, this, &MainWindow::onSliderChanged);
+    connect(m_rangeShiftSlider, &QSlider::valueChanged, this,
+            &MainWindow::onRangeShiftChanged);
+
+    // Slider and spin box mirror each other. The echo stops on its own: the
+    // second setValue() finds the value already set and stays quiet.
+    connect(m_rangeShiftSlider, &QSlider::valueChanged, m_rangeShiftSpin,
+            &QSpinBox::setValue);
+    connect(m_rangeShiftSpin, &QSpinBox::valueChanged, m_rangeShiftSlider,
+            &QSlider::setValue);
     connect(m_autoRegisterBtn, &QPushButton::toggled, this, &MainWindow::onAutoRegisterClicked);
     connect(m_selectPointsBtn, &QPushButton::toggled, this,
             &MainWindow::onSelectPointsToggled);
@@ -64,15 +73,49 @@ void MainWindow::setupUI()
     m_autoRegisterBtn->setCheckable(true);
     m_selectPointsBtn->setCheckable(true);
 
-    // m_currentIso is the isovalue the surface is extracted at; keep the
-    // slider showing the same number so the UI never lies about the view.
-    m_currentIso = 400;
+    // The two contour values Auto Register extracts its target surfaces at.
+    // Neither is on screen any more - the right view is a volume rendering -
+    // so they are plain typed settings rather than slider-driven.
+    m_enamelIsoSpin = new QSpinBox(m_rightControlsWidget);
+    m_enamelIsoSpin->setRange(-1000, 6000);
+    m_enamelIsoSpin->setSingleStep(50);
+    m_enamelIsoSpin->setValue(400);
+    m_enamelIsoSpin->setToolTip(
+        "Contour value for the enamel target surface, taken from the image\n"
+        "after it is thresholded to 1800-6000. The engine's own default is\n"
+        "1800.");
 
-    m_isoSlider = new QSlider(Qt::Horizontal, m_rightControlsWidget);
-    m_isoSlider->setMinimum(-1000);
-    m_isoSlider->setMaximum(1000);
-    m_isoSlider->setValue(static_cast<int>(m_currentIso));
-    m_isoSlider->setMinimumWidth(200);
+    m_fullJawIsoSpin = new QSpinBox(m_rightControlsWidget);
+    m_fullJawIsoSpin->setRange(-1000, 6000);
+    m_fullJawIsoSpin->setSingleStep(50);
+    m_fullJawIsoSpin->setValue(400);
+    m_fullJawIsoSpin->setToolTip(
+        "Contour value for the full jaw target surface, taken straight from\n"
+        "the unthresholded image.");
+
+    // The slider shifts the volume transfer functions along the scalar axis.
+    // Its real starting value is chosen per series in
+    // applySuggestedRangeShift(); 0 is the no-shift identity.
+    m_rangeShiftSpin = new QSpinBox(m_rightControlsWidget);
+    m_rangeShiftSpin->setRange(-2000, 2000);
+    m_rangeShiftSpin->setSingleStep(10);
+    m_rangeShiftSpin->setValue(0);
+
+    m_rangeShiftSlider = new PrecisionSlider(Qt::Horizontal, m_rightControlsWidget);
+    m_rangeShiftSlider->setMinimum(m_rangeShiftSpin->minimum());
+    m_rangeShiftSlider->setMaximum(m_rangeShiftSpin->maximum());
+    m_rangeShiftSlider->setValue(0);
+    m_rangeShiftSlider->setMinimumWidth(200);
+
+    // Roughly a seventh of a unit per pixel when easing the handle along, six
+    // per pixel when thrown - the full 4000-unit span stays one gesture away
+    // without giving up single-unit trimming.
+    m_rangeShiftSlider->setDragGain(0.15, 6.0);
+    m_rangeShiftSlider->setToolTip(
+        "Slides the opacity/colour preset along the scalar axis.\n"
+        "Drag right to fade out soft tissue and leave bone and teeth.\n"
+        "Drag slowly for fine steps, quickly to cover ground; the wheel and\n"
+        "arrow keys move one unit at a time.");
 
     // ---- RMSE readout box ----
     m_rmsBox = new QGroupBox("Registration Accuracy", m_rightControlsWidget);
@@ -94,13 +137,27 @@ void MainWindow::setupUI()
 
     QVBoxLayout *vLayout = new QVBoxLayout(m_rightControlsWidget);
 
+    // Caption on the left, the editable field on the right.
+    auto addFieldRow = [this, vLayout](const QString &caption, QWidget *field) {
+        QHBoxLayout *row = new QHBoxLayout();
+        row->addWidget(new QLabel(caption, m_rightControlsWidget));
+        row->addStretch(1);
+        row->addWidget(field);
+        vLayout->addLayout(row);
+    };
+
     vLayout->addWidget(m_loadStlBtn);
     vLayout->addWidget(m_loadDicomBtn);
     vLayout->addSpacing(12);
     vLayout->addWidget(m_autoRegisterBtn);
     vLayout->addWidget(m_selectPointsBtn);
     vLayout->addWidget(m_clearSelectPointsBtn);
-    vLayout->addWidget(m_isoSlider);
+    vLayout->addSpacing(12);
+    addFieldRow("Enamel isovalue", m_enamelIsoSpin);
+    addFieldRow("Full jaw isovalue", m_fullJawIsoSpin);
+    vLayout->addSpacing(12);
+    addFieldRow("Volume range shift", m_rangeShiftSpin);
+    vLayout->addWidget(m_rangeShiftSlider);
     vLayout->addSpacing(12);
     vLayout->addWidget(m_rmsBox);
     vLayout->addStretch(1);
@@ -164,13 +221,15 @@ bool MainWindow::handlePointSelectionClick(QMouseEvent* mouseEvent) {
         return true;
     }
 
+    // GetProp3D() covers both cases: the STL actor and the DICOM volume.
+    // GetActor() alone would be null for a hit on the volume.
     bool isStl = true;
-    vtkActor* pickedActor = m_cellPicker->GetActor();
-    if (pickedActor != m_stlActor.GetPointer()) {
+    vtkProp3D* pickedProp = m_cellPicker->GetProp3D();
+    if (pickedProp != m_stlActor.GetPointer()) {
         isStl = false;
 
-        if (pickedActor != m_dicomActor.GetPointer()) {
-            qDebug() << "Picked actor is not STL or CBCT.";
+        if (pickedProp != m_dicomVolume.GetPointer()) {
+            qDebug() << "Picked prop is not STL or CBCT.";
             return true;
         }
     }
@@ -257,9 +316,15 @@ void MainWindow::setupData() {
     // in refreshScene(), which runs again after every user-triggered load.
     m_stlActor->SetMapper(m_stlMapper);
 
-    m_dicomSurfaceMapper->ScalarVisibilityOff();
-    m_dicomActor->SetMapper(m_dicomSurfaceMapper);
-    m_dicomActor->SetProperty(m_regVM->getSurfaceProps());
+    // Right view is a direct volume rendering of the raw scalars, so the
+    // transfer functions (not an isovalue) decide what is visible.
+    m_dicomMapper->SetBlendModeToComposite();
+    m_dicomVolume->SetMapper(m_dicomMapper);
+    m_dicomVolume->SetProperty(m_regVM->getVolProps());
+
+    // vtkCellPicker ray-casts a volume until the accumulated opacity crosses
+    // this value; without it a pick on the volume returns nothing.
+    m_cellPicker->SetVolumeOpacityIsovalue(0.05);
 
     refreshScene(true);
 }
@@ -270,7 +335,7 @@ void MainWindow::refreshScene(bool resetCameras) {
     // 1. Detach actors first so no renderer holds a mapper mid-swap.
     m_leftRenderer->RemoveActor(m_stlActor);
     m_rightRenderer->RemoveActor(m_stlActor);
-    m_rightRenderer->RemoveActor(m_dicomActor);
+    m_rightRenderer->RemoveViewProp(m_dicomVolume);
 
     // 2. Drop any registration transform - it belonged to the old data.
     m_stlActor->SetUserMatrix(nullptr);
@@ -284,18 +349,20 @@ void MainWindow::refreshScene(bool resetCameras) {
         m_stlMapper->SetInputData(nullptr);
     }
 
-    bool haveSurface = false;
+    // The right view shows the volume exactly as read: no threshold, no
+    // smoothing, no isosurface extraction.
+    bool haveVolume = false;
     if (m_regVM->hasDicom()) {
-        vtkSmartPointer<vtkPolyData> surface =
-            m_regVM->getSurfaceData(m_currentIso);
-        m_dicomSurfaceMapper->SetInputData(surface);
+        vtkSmartPointer<vtkImageData> raw = m_regVM->getRawDicomData();
+        m_dicomMapper->SetInputData(raw);
 
-        if (surface != nullptr && surface->GetNumberOfPoints() > 0) {
-            m_rightRenderer->AddActor(m_dicomActor);
-            haveSurface = true;
+        if (raw != nullptr && raw->GetNumberOfPoints() > 0) {
+            m_rightRenderer->AddViewProp(m_dicomVolume);
+            haveVolume = true;
         }
     } else {
-        m_dicomSurfaceMapper->SetInputData(nullptr);
+        // Cast is required: SetInputData is overloaded on three dataset types.
+        m_dicomMapper->SetInputData(static_cast<vtkImageData*>(nullptr));
     }
 
     // 4. Only reset a camera on a renderer that actually contains something -
@@ -304,7 +371,7 @@ void MainWindow::refreshScene(bool resetCameras) {
         if (haveStl) {
             m_leftRenderer->ResetCamera();
         }
-        if (haveSurface) {
+        if (haveVolume) {
             m_rightRenderer->ResetCamera();
         }
     }
@@ -318,7 +385,8 @@ void MainWindow::updateControlsEnabled() {
     m_autoRegisterBtn->setEnabled(ready);
     m_selectPointsBtn->setEnabled(ready);
     m_clearSelectPointsBtn->setEnabled(ready);
-    m_isoSlider->setEnabled(m_regVM->hasDicom());
+    m_rangeShiftSlider->setEnabled(m_regVM->hasDicom());
+    m_rangeShiftSpin->setEnabled(m_regVM->hasDicom());
 }
 
 void MainWindow::onLoadStlClicked() {
@@ -368,6 +436,9 @@ void MainWindow::onLoadDicomClicked() {
         return;
     }
 
+    // Must run before the scene is rendered: the transfer functions decide
+    // whether the volume shows up at all.
+    applySuggestedRangeShift();
     refreshScene(true);
     updateControlsEnabled();
     showRmsMessage(m_regVM->hasStl() ? "Ready - run Auto Register"
@@ -412,15 +483,36 @@ void MainWindow::updateRmsDisplay(const ImageRegistration::RmsResult& result) {
     m_rmsValueLabel->setStyleSheet(QString("color: %1;").arg(colour));
 }
 
-void MainWindow::onSliderChanged(int val)
+void MainWindow::onRangeShiftChanged(int val)
 {
     if (!m_regVM->hasDicom()) {
         return;
     }
 
-    m_currentIso = val;  // keep in sync - refreshScene() reads this
-    m_dicomSurfaceMapper->SetInputData(m_regVM->getSurfaceData(val));
+    m_regVM->setVolumeRangeShift(static_cast<double>(val));
     m_renderWindow->Render();
+}
+
+// Picks the shift that lines the HU preset up with this particular series and
+// pushes it through the slider, so the first frame after a load is already
+// readable instead of a solid fog block.
+void MainWindow::applySuggestedRangeShift() {
+    if (!m_regVM->hasDicom()) {
+        return;
+    }
+
+    const int suggested =
+        qBound(m_rangeShiftSlider->minimum(),
+               qRound(m_regVM->suggestVolumeRangeShift()),
+               m_rangeShiftSlider->maximum());
+
+    if (m_rangeShiftSlider->value() != suggested) {
+        m_rangeShiftSlider->setValue(suggested);  // valueChanged does the work
+    } else {
+        // setValue() stays silent when the value is unchanged, and a reload
+        // still has to push the shift through to the transfer functions.
+        onRangeShiftChanged(suggested);
+    }
 }
 void MainWindow::resetSelectPointsMode() {
     m_selectPointsMode = false;
@@ -442,7 +534,8 @@ void MainWindow::onAutoRegisterClicked(bool checked) {
         timer.start();
 
         ImageRegistration::RegistrationResult result =
-            m_regVM->performRegistration(m_currentIso);
+            m_regVM->performRegistration(m_enamelIsoSpin->value(),
+                                         m_fullJawIsoSpin->value());
 
         qDebug() << "Execution Time:" << timer.elapsed() / 1000.0 << "s.";
 

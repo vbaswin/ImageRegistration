@@ -85,6 +85,8 @@ void DataLoader::setupTransferFunctions()
     m_opacityPiecewiseFunction->RemoveAllPoints();
     m_colorTransferFunction->RemoveAllPoints();
 
+    qDebug() << "Transfer function range shift:" << m_rangeShift;
+
     // --- DIAGNOSTIC MAPPING (BROAD RANGE) ---
     // If data is negative (-1000) or a mask (255), we make sure it forces visibility.
     // 0 or -1000 is still invisible (bg), but everything else shows up.
@@ -100,11 +102,10 @@ void DataLoader::setupTransferFunctions()
     // m_colorTransferFunction->AddRGBPoint(3000, 1.0, 1.0, 1.0);    // Metal
 
     for (const auto &point : preset) {
-        // double shiftedHU = point.hu + m_rangeStart;
-        // qDebug() << shiftedHU << " : " << point.hu;
+        const double shiftedHU = point.hu + m_rangeShift;
 
-        m_opacityPiecewiseFunction->AddPoint(point.hu, point.opacity);
-        m_colorTransferFunction->AddRGBPoint(point.hu,
+        m_opacityPiecewiseFunction->AddPoint(shiftedHU, point.opacity);
+        m_colorTransferFunction->AddRGBPoint(shiftedHU,
                                              static_cast<double>(point.r) / 255.0,
                                              static_cast<double>(point.g) / 255.0,
                                              static_cast<double>(point.b) / 255.0);
@@ -257,6 +258,42 @@ vtkSmartPointer<vtkImageData> DataLoader::getDicomDataNoFilter() {
 vtkSmartPointer<vtkVolumeProperty> DataLoader::getVolProps()
 {
     return m_prop;
+}
+
+void DataLoader::setVolumeRangeShift(double shift)
+{
+    m_rangeShift = shift;
+
+    // m_prop keeps pointers to these two functions, so rebuilding the points
+    // in place is enough - the mapper picks up the new modification time.
+    setupTransferFunctions();
+}
+
+double DataLoader::getVolumeRangeShift() const
+{
+    return m_rangeShift;
+}
+
+double DataLoader::suggestVolumeRangeShift() const
+{
+    if (m_dicomDataNoFilter == nullptr) {
+        return 0.0;
+    }
+
+    double range[2];
+    m_dicomDataNoFilter->GetScalarRange(range);
+
+    // Anything reaching well below zero is already Hounsfield-like and needs
+    // no shift. Testing against -500 rather than -1000 keeps the padding
+    // values CT scanners write outside the FOV (-2048, -3024, ...) from
+    // dragging the preset down into nonsense.
+    if (range[0] < -500.0) {
+        return 0.0;
+    }
+
+    // Otherwise the series is offset - line the preset's air point up with
+    // the darkest voxel present.
+    return range[0] + 1000.0;
 }
 
 vtkSmartPointer<vtkPolyData> DataLoader::getSurfaceData(double contourValue) {

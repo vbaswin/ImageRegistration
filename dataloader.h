@@ -26,6 +26,15 @@ public:
     bool loadDicom(const QString &folderPath);
     void setupTransferFunctions();
 
+    // The transfer-function preset below is written in true Hounsfield units,
+    // where air sits at -1000. Plenty of CBCT series come off the reader
+    // offset (air at 0), which would push every voxel past the first opacity
+    // point and render the volume as a solid fog block. The shift slides the
+    // whole preset along the scalar axis to line it back up.
+    void setVolumeRangeShift(double shift);
+    double getVolumeRangeShift() const;
+    double suggestVolumeRangeShift() const;
+
     bool hasStl() const;
     bool hasDicom() const;
     // bool loadCbct(QString &filePath);
@@ -49,6 +58,8 @@ private:
     // Readers are now created fresh inside loadStl()/loadDicom() so that no
     // pipeline state survives between loads and no member aliases a reader's
     // internal output object.
+
+    double m_rangeShift = 0.0;
 
     vtkSmartPointer<vtkPiecewiseFunction> m_opacityPiecewiseFunction;
     vtkSmartPointer<vtkColorTransferFunction> m_colorTransferFunction;

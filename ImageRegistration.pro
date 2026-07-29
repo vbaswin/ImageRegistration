@@ -13,6 +13,7 @@ SOURCES += \
     dataloader.cpp \
     main.cpp \
     mainwindow.cpp \
+    precisionslider.cpp \
     registerviewmodel.cpp \
     registration/dentalregistrationengine.cpp \
     registration/registrationpointevaluator.cpp \
@@ -22,6 +23,7 @@ SOURCES += \
 HEADERS += \
     dataloader.h \
     mainwindow.h \
+    precisionslider.h \
     registerviewmodel.h \
     registration/RegistrationTypes.h \
     registration/dentalregistrationengine.h \

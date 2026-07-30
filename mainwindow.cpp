@@ -1,6 +1,9 @@
 #include "mainwindow.h"
 
 #include <vtkSphereSource.h>
+#include <vtkTextProperty.h>
+
+#include <string>
 
 #include <QDebug>
 #include <QElapsedTimer>
@@ -45,6 +48,7 @@ MainWindow::MainWindow(std::shared_ptr<RegisterViewModel> rVM, QWidget *parent)
 
     updateControlsEnabled();
     showRmsMessage("Load an STL and a DICOM folder to begin");
+    showAutoAccuracyMessage("Run Auto Register to measure");
 }
 
 MainWindow::~MainWindow() {}
@@ -76,10 +80,16 @@ void MainWindow::setupUI()
     // The two contour values Auto Register extracts its target surfaces at.
     // Neither is on screen any more - the right view is a volume rendering -
     // so they are plain typed settings rather than slider-driven.
+    // Both spin boxes are seeded from the engine's own defaults. They used to
+    // carry their own literals, and because performRegistration() passes the
+    // spin box value straight into the settings, the UI silently overrode
+    // RegistrationTypes.h - editing the default there had no effect at all.
+    const ImageRegistration::RegistrationSettings defaultSettings;
+
     m_enamelIsoSpin = new QSpinBox(m_rightControlsWidget);
     m_enamelIsoSpin->setRange(-1000, 6000);
     m_enamelIsoSpin->setSingleStep(50);
-    m_enamelIsoSpin->setValue(400);
+    m_enamelIsoSpin->setValue(qRound(defaultSettings.enamelIsoValue));
     m_enamelIsoSpin->setToolTip(
         "Fallback only. Used when no temp_seg_5class.nii.gz sits beside the\n"
         "DICOM folder, in which case the teeth are located by thresholding the\n"
@@ -89,10 +99,16 @@ void MainWindow::setupUI()
     m_fullJawIsoSpin = new QSpinBox(m_rightControlsWidget);
     m_fullJawIsoSpin->setRange(-1000, 6000);
     m_fullJawIsoSpin->setSingleStep(50);
-    m_fullJawIsoSpin->setValue(400);
+    m_fullJawIsoSpin->setValue(qRound(defaultSettings.fullJawIsoValue));
     m_fullJawIsoSpin->setToolTip(
-        "Contour value for the full jaw target surface, taken straight from\n"
-        "the unthresholded image.");
+        "Where the CBCT tooth surface is drawn. NOT a tissue threshold: the\n"
+        "loaded volume is already masked, so it steps from tooth straight to\n"
+        "-1000 in one voxel and this only positions the contour inside that\n"
+        "voxel.\n\n"
+        "Calibrated against the measured registration error. At 400 the pulp\n"
+        "chamber falls below the value and a false surface appears inside\n"
+        "every tooth; far below -350 the surface pins to the flat mask face\n"
+        "and the shading normals degrade. -350 is the measured optimum.");
 
     // The slider shifts the volume transfer functions along the scalar axis.
     // Its real starting value is chosen per series in
@@ -119,7 +135,11 @@ void MainWindow::setupUI()
         "arrow keys move one unit at a time.");
 
     // ---- RMSE readout box ----
-    m_rmsBox = new QGroupBox("Registration Accuracy", m_rightControlsWidget);
+    // Landmark deviation: the same registration measured against a handful of
+    // hand-picked corresponding points instead of the whole surface. Its own
+    // picking noise is larger than the registration error, so it is a sanity
+    // check on the surface figure above, not a competing accuracy number.
+    m_rmsBox = new QGroupBox("Landmark Deviation", m_rightControlsWidget);
     QVBoxLayout *rmsLayout = new QVBoxLayout(m_rmsBox);
 
     m_rmsValueLabel = new QLabel("--", m_rmsBox);
@@ -135,6 +155,33 @@ void MainWindow::setupUI()
 
     rmsLayout->addWidget(m_rmsValueLabel);
     rmsLayout->addWidget(m_rmsDetailLabel);
+
+    // ---- automatic accuracy readout ----
+    // The pipeline's own measure: the distance from every CBCT crown point to
+    // the nearest registered STL point. Tens of thousands of points rather than
+    // a handful, so it is far less noisy than picking - but it only sees the
+    // surfaces the pipeline chose to register, which is why both are shown.
+    // Named for WHAT is measured, not who measured it. "Auto/Manual
+    // Registration" would read as two registration modes - user-driven
+    // alignment is a real feature in most registration software and this app
+    // has no such thing. Both boxes describe the same single registration; they
+    // differ only in what they measure it against.
+    m_autoBox = new QGroupBox("Surface Deviation", m_rightControlsWidget);
+    QVBoxLayout* autoLayout = new QVBoxLayout(m_autoBox);
+
+    m_autoValueLabel = new QLabel("--", m_autoBox);
+    m_autoValueLabel->setAlignment(Qt::AlignCenter);
+    QFont autoFont = m_autoValueLabel->font();
+    autoFont.setPointSize(autoFont.pointSize() + 8);
+    autoFont.setBold(true);
+    m_autoValueLabel->setFont(autoFont);
+
+    m_autoDetailLabel = new QLabel(QString(), m_autoBox);
+    m_autoDetailLabel->setAlignment(Qt::AlignCenter);
+    m_autoDetailLabel->setWordWrap(true);
+
+    autoLayout->addWidget(m_autoValueLabel);
+    autoLayout->addWidget(m_autoDetailLabel);
 
     QVBoxLayout *vLayout = new QVBoxLayout(m_rightControlsWidget);
 
@@ -160,6 +207,8 @@ void MainWindow::setupUI()
     addFieldRow("Volume range shift", m_rangeShiftSpin);
     vLayout->addWidget(m_rangeShiftSlider);
     vLayout->addSpacing(12);
+    vLayout->addWidget(m_autoBox);
+    vLayout->addSpacing(8);
     vLayout->addWidget(m_rmsBox);
     vLayout->addStretch(1);
 
@@ -179,6 +228,37 @@ void MainWindow::setupUI()
 
     m_leftRenderer->SetViewport(leftViewPort);
     m_rightRenderer->SetViewport(rightViewPort);
+
+    // ---- label overlay layer ----
+    // The pair numbers are 3D props, so in a single layer they are depth-tested
+    // against the very surface they annotate and vanish behind cusps and bone -
+    // you had to orbit the model to read them. A second layer resets the depth
+    // buffer before drawing (PreserveDepthBuffer is off by default), so
+    // anything in it is always on top. SetLayer(1) also makes the background
+    // transparent, so the geometry below still shows through.
+    m_renderWindow->SetNumberOfLayers(2);
+    m_leftRenderer->SetLayer(0);
+    m_rightRenderer->SetLayer(0);
+
+    m_leftLabelRenderer->SetLayer(1);
+    m_rightLabelRenderer->SetLayer(1);
+    m_leftLabelRenderer->SetViewport(leftViewPort);
+    m_rightLabelRenderer->SetViewport(rightViewPort);
+
+    // Share the cameras so the labels track the view exactly. Never call
+    // ResetCamera() on these two - it would reframe the shared camera around
+    // the labels instead of around the data.
+    m_leftLabelRenderer->SetActiveCamera(m_leftRenderer->GetActiveCamera());
+    m_rightLabelRenderer->SetActiveCamera(m_rightRenderer->GetActiveCamera());
+
+    // Two renderers now share each half of the viewport, so the overlays have
+    // to opt out of interaction or FindPokedRenderer() could hand picking to an
+    // empty renderer and every click would miss.
+    m_leftLabelRenderer->InteractiveOff();
+    m_rightLabelRenderer->InteractiveOff();
+
+    m_renderWindow->AddRenderer(m_leftLabelRenderer);
+    m_renderWindow->AddRenderer(m_rightLabelRenderer);
 }
 
 void MainWindow::onSelectPointsToggled(bool checked) {
@@ -199,8 +279,15 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 bool MainWindow::handlePointSelectionClick(QMouseEvent* mouseEvent) {
-    const int x = mouseEvent->pos().x();
-    const int y = m_vtkWidget->height() - mouseEvent->pos().y() - 1;
+    // Qt reports the cursor in LOGICAL pixels; VTK picks in DEVICE pixels. On
+    // any display running at a scale factor other than 100% the two differ by
+    // exactly that factor, which is why the marker lands away from the cursor
+    // and drifts further the closer you click to the right or bottom edge.
+    const double dpr = m_vtkWidget->devicePixelRatioF();
+    const int* windowSize = m_renderWindow->GetSize();
+
+    const int x = qRound(mouseEvent->position().x() * dpr);
+    const int y = windowSize[1] - qRound(mouseEvent->position().y() * dpr) - 1;
 
     vtkRenderWindowInteractor* interactor = m_renderWindow->GetInteractor();
 
@@ -238,6 +325,24 @@ bool MainWindow::handlePointSelectionClick(QMouseEvent* mouseEvent) {
     double point[3];
     m_cellPicker->GetPickPosition(point);
 
+    // The picker returns a WORLD position. Once Auto Register has run, the STL
+    // actor carries the registration matrix, so a pick on it comes back already
+    // in CBCT space - and the evaluator would then apply the transform a second
+    // time. Undo the actor's matrix here so a stored STL point is always in the
+    // STL's own frame, whether it was picked before or after registration.
+    if (isStl && m_stlActor->GetUserMatrix() != nullptr) {
+        vtkNew<vtkMatrix4x4> inverse;
+        vtkMatrix4x4::Invert(m_stlActor->GetUserMatrix(), inverse);
+
+        const double worldPoint[4] = {point[0], point[1], point[2], 1.0};
+        double localPoint[4] = {0.0, 0.0, 0.0, 1.0};
+        inverse->MultiplyPoint(worldPoint, localPoint);
+
+        point[0] = localPoint[0];
+        point[1] = localPoint[1];
+        point[2] = localPoint[2];
+    }
+
     addPointMarker(renderer, point, isStl);
     m_regVM->savePoint({point[0], point[1], point[2]}, isStl);
     updateRmsDisplay(m_regVM->calculateRMS());
@@ -246,8 +351,32 @@ bool MainWindow::handlePointSelectionClick(QMouseEvent* mouseEvent) {
     return true;
 }
 
+vtkRenderer* MainWindow::labelRendererFor(vtkRenderer* baseRenderer) const {
+    if (baseRenderer == m_rightRenderer.GetPointer()) {
+        return m_rightLabelRenderer.GetPointer();
+    }
+    return m_leftLabelRenderer.GetPointer();
+}
+
 void MainWindow::addPointMarker(vtkRenderer* renderer, const double point[3],
                                 bool isStl) {
+    // Magenta for the scan, green for the CBCT. Both stay distinct from the
+    // teal STL surface AND the warm bone, and from each other - so a glance is
+    // enough to see which side a marker belongs to once the two sets overlap
+    // in the right-hand view after registration.
+    const double colour[3] = {isStl ? 0.95 : 0.15, isStl ? 0.15 : 0.95,
+                              isStl ? 0.55 : 0.35};
+
+    // Pair number. The evaluator pairs strictly by pick order, so STL point n
+    // is compared against CBCT point n; showing both as "n" makes a crossed
+    // pairing obvious instead of silently wrong.
+    int pairNumber = 1;
+    for (const auto& existing : m_pointMarkers) {
+        if (existing.isStl == isStl) {
+            ++pairNumber;
+        }
+    }
+
     vtkSmartPointer<vtkSphereSource> sphere =
         vtkSmartPointer<vtkSphereSource>::New();
 
@@ -264,12 +393,55 @@ void MainWindow::addPointMarker(vtkRenderer* renderer, const double point[3],
     vtkSmartPointer<vtkActor> marker = vtkSmartPointer<vtkActor>::New();
 
     marker->SetMapper(mapper);
-    marker->GetProperty()->SetColor(0.0, 1.0, 0.0);
-    marker->GetProperty()->SetAmbient(0.4);
+    marker->GetProperty()->SetColor(colour[0], colour[1], colour[2]);
+    marker->GetProperty()->SetAmbient(0.45);
     marker->GetProperty()->SetDiffuse(0.8);
 
+    // STL markers are positioned in the STL's own frame, so they need the same
+    // matrix the STL actor is carrying in order to render where they were
+    // clicked. setStlRegistrationState() keeps this in step afterwards.
+    if (isStl) {
+        marker->SetUserMatrix(m_stlActor->GetUserMatrix());
+    }
+
+    // The billboard anchors on a plain world position rather than a prop
+    // matrix, so place it explicitly.
+    double world[3] = {point[0], point[1], point[2]};
+    if (isStl && m_stlActor->GetUserMatrix() != nullptr) {
+        const double local[4] = {point[0], point[1], point[2], 1.0};
+        double transformed[4] = {0.0, 0.0, 0.0, 1.0};
+        m_stlActor->GetUserMatrix()->MultiplyPoint(local, transformed);
+        world[0] = transformed[0];
+        world[1] = transformed[1];
+        world[2] = transformed[2];
+    }
+
+    vtkSmartPointer<vtkBillboardTextActor3D> label =
+        vtkSmartPointer<vtkBillboardTextActor3D>::New();
+    const std::string text = std::to_string(pairNumber);
+    label->SetInput(text.c_str());
+    label->SetPosition(world[0], world[1], world[2]);
+    label->SetDisplayOffset(0, 14);   // sit just above the sphere
+    label->GetTextProperty()->SetFontSize(18);
+    label->GetTextProperty()->SetBold(true);
+    label->GetTextProperty()->SetColor(colour[0], colour[1], colour[2]);
+    label->GetTextProperty()->SetJustificationToCentered();
+    label->GetTextProperty()->SetVerticalJustificationToBottom();
+
+    // Text drawn in the translucent pass can be swallowed by the volume
+    // rendering; forcing it opaque keeps the numbers readable.
+    label->ForceOpaqueOn();
+
     renderer->AddActor(marker);
-    m_pointMarkers.push_back({marker, renderer, isStl});
+    labelRendererFor(renderer)->AddActor(label);
+
+    PointMarker record;
+    record.actor = marker;
+    record.label = label;
+    record.renderer = renderer;
+    record.isStl = isStl;
+    record.localPosition = {point[0], point[1], point[2]};
+    m_pointMarkers.push_back(record);
 }
 
 void MainWindow::clearPointMarkers() {
@@ -277,17 +449,30 @@ void MainWindow::clearPointMarkers() {
     for (const auto& marker : m_pointMarkers) {
         m_leftRenderer->RemoveActor(marker.actor);
         m_rightRenderer->RemoveActor(marker.actor);
+        m_leftLabelRenderer->RemoveActor(marker.label);
+        m_rightLabelRenderer->RemoveActor(marker.label);
     }
 
     m_pointMarkers.clear();
     m_regVM->clearPoints();
     showRmsMessage("No picked points");
+    // The automatic measure is independent of picking, so it is deliberately
+    // left alone here.
 
     m_renderWindow->Render();
 }
 
 void MainWindow::setStlRegistrationState(vtkMatrix4x4* matrix,
                                          bool registered) {
+    // The evaluator's transform has to mirror what is actually on screen. It
+    // used to outlive the displayed registration: after un-toggling Auto
+    // Register the STL was drawn unregistered, but the matrix was still held,
+    // so picking a pair reported an RMS for a registration nobody was looking
+    // at. That is the "RMS appears before I click Auto Register" case.
+    if (!registered) {
+        m_regVM->clearRegistration();
+    }
+
     vtkRenderer* targetRenderer =
         registered ? m_rightRenderer.GetPointer() : m_leftRenderer.GetPointer();
 
@@ -305,9 +490,27 @@ void MainWindow::setStlRegistrationState(vtkMatrix4x4* matrix,
 
         m_leftRenderer->RemoveActor(marker.actor);
         m_rightRenderer->RemoveActor(marker.actor);
+        m_leftLabelRenderer->RemoveActor(marker.label);
+        m_rightLabelRenderer->RemoveActor(marker.label);
 
         marker.actor->SetUserMatrix(matrix);
+
+        // The label has no prop matrix to ride on, so move it by hand.
+        const double local[4] = {marker.localPosition[0],
+                                 marker.localPosition[1],
+                                 marker.localPosition[2], 1.0};
+        double world[4] = {0.0, 0.0, 0.0, 1.0};
+        if (matrix != nullptr) {
+            matrix->MultiplyPoint(local, world);
+        } else {
+            world[0] = local[0];
+            world[1] = local[1];
+            world[2] = local[2];
+        }
+        marker.label->SetPosition(world[0], world[1], world[2]);
+
         targetRenderer->AddActor(marker.actor);
+        labelRendererFor(targetRenderer)->AddActor(marker.label);
         marker.renderer = targetRenderer;
     }
 }
@@ -316,6 +519,23 @@ void MainWindow::setupData() {
     // Wire the static parts of the pipeline once. The data itself is attached
     // in refreshScene(), which runs again after every user-triggered load.
     m_stlActor->SetMapper(m_stlMapper);
+
+    // The scan renders in a cool teal against the CBCT's warm palette - tans,
+    // creams and greys. It was previously the default white, which is almost
+    // exactly cortical bone's colour, so the two surfaces blended and the
+    // overlap could not be judged. Teal is the far side of the blue-yellow
+    // axis from bone, so it stays separable under red-green colour blindness;
+    // a green overlay would not, and green is already the picked-point colour.
+    m_stlActor->GetProperty()->SetColor(0.16, 0.68, 0.75);
+    m_stlActor->GetProperty()->SetAmbient(0.20);
+    m_stlActor->GetProperty()->SetDiffuse(0.70);
+
+    // The default property has no specular at all, which flattens the cusps
+    // and fissures. A tight highlight makes the occlusal relief readable, so
+    // you can see which surfaces are seated and which are floating.
+    m_stlActor->GetProperty()->SetSpecular(0.35);
+    m_stlActor->GetProperty()->SetSpecularPower(40.0);
+    m_stlActor->GetProperty()->SetInterpolationToPhong();
 
     // Right view is a direct volume rendering of the raw scalars, so the
     // transfer functions (not an isovalue) decide what is visible.
@@ -336,9 +556,16 @@ void MainWindow::setupData() {
     m_dicomVolume->SetMapper(m_dicomMapper);
     m_dicomVolume->SetProperty(m_regVM->getVolProps());
 
-    // vtkCellPicker ray-casts a volume until the accumulated opacity crosses
-    // this value; without it a pick on the volume returns nothing.
+    // vtkCellPicker ray-casts a volume until the opacity crosses this value;
+    // without it a pick on the volume returns nothing.
     m_cellPicker->SetVolumeOpacityIsovalue(0.05);
+
+    // By default the picker consults only the SCALAR opacity function, so it
+    // ignores the gradient opacity that now shapes what is actually drawn -
+    // meaning it can stop at a location that is invisible on screen, in front
+    // of the surface you clicked. This makes it use the same product the
+    // renderer does.
+    m_cellPicker->UseVolumeGradientOpacityOn();
 
     refreshScene(true);
 }
@@ -421,6 +648,7 @@ void MainWindow::onLoadStlClicked() {
 
     if (!m_regVM->loadStlFile(path)) {
         showRmsMessage("STL load failed - see application output");
+        showAutoAccuracyMessage("No data loaded");
         return;
     }
 
@@ -428,6 +656,7 @@ void MainWindow::onLoadStlClicked() {
     updateControlsEnabled();
     showRmsMessage(m_regVM->hasDicom() ? "Ready - run Auto Register"
                                        : "Now load a DICOM folder");
+    showAutoAccuracyMessage("Run Auto Register to measure");
 }
 
 void MainWindow::onLoadDicomClicked() {
@@ -447,6 +676,7 @@ void MainWindow::onLoadDicomClicked() {
 
     if (!m_regVM->loadDicomFolder(dir)) {
         showRmsMessage("DICOM load failed - see application output");
+        showAutoAccuracyMessage("No data loaded");
         return;
     }
 
@@ -459,6 +689,7 @@ void MainWindow::onLoadDicomClicked() {
     qDebug().noquote() << m_regVM->labelStatus();
     showRmsMessage(m_regVM->hasStl() ? "Ready - run Auto Register"
                                      : "Now load an STL file");
+    showAutoAccuracyMessage("Run Auto Register to measure");
 }
 
 void MainWindow::showRmsMessage(const QString& text) {
@@ -466,6 +697,42 @@ void MainWindow::showRmsMessage(const QString& text) {
     m_rmsValueLabel->setStyleSheet(QString());
     m_rmsDetailLabel->setText(text);
     m_rmsBox->setStyleSheet(QString());
+}
+
+void MainWindow::showAutoAccuracyMessage(const QString& text) {
+    m_autoValueLabel->setText("--");
+    m_autoValueLabel->setStyleSheet(QString());
+    m_autoDetailLabel->setText(text);
+    m_autoBox->setStyleSheet(QString());
+}
+
+void MainWindow::updateAutoAccuracyDisplay(
+    const ImageRegistration::RegistrationResult& result) {
+    if (!result.autoResidualValid) {
+        showAutoAccuracyMessage("No automatic measure available");
+        return;
+    }
+
+    m_autoValueLabel->setText(
+        QString::number(result.autoResidualRms, 'f', 3) + " mm");
+
+    m_autoDetailLabel->setText(
+        QString("median %1 mm | %2% under 0.5 mm\n%3 CBCT surface points")
+            .arg(QString::number(result.autoResidualP50, 'f', 3))
+            .arg(QString::number(result.autoResidualWithin05, 'f', 1))
+            .arg(result.autoResidualPoints));
+
+    // Same thresholds as the picked-point box so the two read alike.
+    const QString colour = result.autoResidualRms < 1.0   ? "#3fa34d"
+                           : result.autoResidualRms < 2.0 ? "#c9a227"
+                                                          : "#c0392b";
+
+    m_autoBox->setStyleSheet(
+        QString("QGroupBox { border: 2px solid %1; border-radius: 6px; "
+                "margin-top: 8px; padding: 8px; } "
+                "QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+            .arg(colour));
+    m_autoValueLabel->setStyleSheet(QString("color: %1;").arg(colour));
 }
 
 void MainWindow::updateRmsDisplay(const ImageRegistration::RmsResult& result) {
@@ -563,18 +830,21 @@ void MainWindow::onAutoRegisterClicked(bool checked) {
             setStlRegistrationState(identityMatrix.GetPointer(), false);
             showRmsMessage("Registration failed: " +
                            QString::fromStdString(result.message));
+            showAutoAccuracyMessage("Registration failed");
             m_renderWindow->Render();
             return;
         }
 
         setStlRegistrationState(result.transformMatrix.GetPointer(), true);
+        updateAutoAccuracyDisplay(result);
         updateRmsDisplay(m_regVM->calculateRMS());
 
     } else {
-        // Un-toggled: STL is shown unregistered again, so the last RMS no
-        // longer describes what is on screen.
+        // Un-toggled: STL is shown unregistered again, so neither the last RMS
+        // nor the automatic measure describes what is on screen.
         setStlRegistrationState(identityMatrix.GetPointer(), false);
         showRmsMessage("Registration cleared");
+        showAutoAccuracyMessage("Registration cleared");
     }
 
     m_renderWindow->Render();

@@ -921,6 +921,25 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
                      << "| <0.3mm" << (100.0 * u03 / res.size())
                      << "% <0.5mm" << (100.0 * u05 / res.size())
                      << "% <1.0mm" << (100.0 * u10 / res.size()) << "%";
+
+            // Trimmed to the best half. Roughly half the CBCT crown surface has
+            // no counterpart in an intraoral scan at all - subgingival below the
+            // gum margin, and interproximal where the scanner cannot reach into
+            // a tight contact - so an untrimmed RMS mostly measures that rather
+            // than registration error.
+            const size_t half = std::max<size_t>(1, res.size() / 2);
+            double sumHalf = 0.0;
+            for (size_t t = 0; t < half; ++t) {
+                sumHalf += static_cast<double>(res[t]) * res[t];
+            }
+
+            result.autoResidualValid = true;
+            result.autoResidualRms = std::sqrt(sumHalf / half);
+            result.autoResidualP50 = q(0.50);
+            result.autoResidualWithin05 = 100.0 * u05 / res.size();
+            result.autoResidualPoints = static_cast<int>(res.size());
+
+            qDebug() << "  trimmed RMS (best 50%)" << result.autoResidualRms;
         }
     }
 

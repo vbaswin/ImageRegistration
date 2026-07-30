@@ -88,6 +88,10 @@ ImageRegistration::RegistrationResult RegisterViewModel::performRegistration(
 
 void RegisterViewModel::clearPoints() { m_pointEvaluator.clearPoints(); }
 
+void RegisterViewModel::clearRegistration() {
+    m_pointEvaluator.setTransform(nullptr);
+}
+
 ImageRegistration::RmsResult RegisterViewModel::calculateRMS() {
     return m_pointEvaluator.calculateRMS();
 }

@@ -32,6 +32,11 @@ public:
  ImageRegistration::RmsResult calculateRMS();
  void clearPoints();
 
+ // Drops the stored transform. Must be called whenever the STL is shown
+ // unregistered, otherwise calculateRMS() keeps reporting against a
+ // registration the user is no longer looking at.
+ void clearRegistration();
+
  // Everything is loaded explicitly by the user at runtime.
  bool loadStlFile(const QString& filePath);
  bool loadDicomFolder(const QString& folderPath);

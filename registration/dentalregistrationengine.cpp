@@ -85,9 +85,18 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(
         settings.enableDiagnostics,
         QString::fromStdString(settings.diagnosticsDirectory));
 
+    RegistrationSettings effective = settings;
+    if (input.toothLabels) {
+        input.toothLabels->occlusalUpWorld(effective.occlusalUpWorld);
+    }
+
+    m_registrationModel->configureDiagnostics(
+        effective.enableDiagnostics,
+        QString::fromStdString(effective.diagnosticsDirectory));
+
     return m_registrationModel->computeTransform(input.sourceStl, targetTeeth,
                                                  targetEntireJaw,
-                                                 teethFromLabels, settings);
+                                                 teethFromLabels, effective);
 }
 
 }  // namespace ImageRegistration

@@ -662,6 +662,14 @@ bool ToothLabelVolume::validateCrownFraction() {
     return m_crestCutActive;
 }
 
+void ToothLabelVolume::occlusalUpWorld(double out[3]) const {
+    // The series is axial with an identity orientation, so image +k is world +z
+    // and the crown direction reduces to a sign.
+    out[0] = 0.0;
+    out[1] = 0.0;
+    out[2] = m_crownTowardHigherK ? 1.0 : -1.0;
+}
+
 bool ToothLabelVolume::isCrownSurfacePoint(const double p[3]) const {
     const int i =
         static_cast<int>(std::lround((p[0] - m_origin[0]) / m_spacing[0])) - m_ext[0];

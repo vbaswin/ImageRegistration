@@ -42,6 +42,13 @@ public:
                                   const pcl::PointCloud<pcl::PointXYZ>& cloud);
     void configureDiagnostics(bool enabled, const QString& outputDirectory);
 
+    // Runs a short ICP from `guess` and returns its fitness, so competing
+    // coarse poses can be compared on the same metric before Stage 5 trims
+    // anything away.
+    float scoreCoarseCandidate(pcl::PointCloud<pcl::PointXYZ>::Ptr source,
+                               pcl::PointCloud<pcl::PointXYZ>::Ptr target,
+                               const Eigen::Matrix4f& guess,
+                               Eigen::Matrix4f& refined);
    private:
     bool m_enableDiagnostics = false;
     QString m_diagnosticsDirectory;
@@ -49,7 +56,8 @@ public:
     QString buildDiagnosticPath(const QString& fileName) const;
 
     vtkSmartPointer<vtkPolyData> cropStlInVtk(
-        vtkSmartPointer<vtkPolyData> inputMesh, float extractionThickness);
+        vtkSmartPointer<vtkPolyData> inputMesh, float extractionThickness,
+        double occlusalUpWorldOut[3] = nullptr);
 
     // Stage 3. Keeps, for every ~2 mm occlusal cell, everything within
     // `descentBudget` of that cell's OWN top - so no arch sector is starved by

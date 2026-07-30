@@ -103,6 +103,10 @@ class ToothLabelVolume {
     double crownFraction() const { return m_crownFraction; }
     const std::string& summary() const { return m_summary; }
 
+    // Unit vector in the DICOM volume's world frame, pointing from the alveolar
+    // crest toward the crowns.
+    void occlusalUpWorld(double out[3]) const;
+
    private:
     ToothLabelVolume() = default;
 

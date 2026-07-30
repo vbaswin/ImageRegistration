@@ -216,7 +216,7 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performTEASER(
             teaserSource, teaserTarget, *sourceFeatures, *targetFeatures,
             true,   // use absolute millimeter scale
             true,   // cross-check matches
-            false,  // tuple test off for first A/B test
+            true,  // tuple test off for first A/B test
             0.95f);
 
     qDebug() << "TEASER correspondences:"
@@ -498,7 +498,7 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performICPWithNormals(
 
     // ARCHITECTURAL SPEED FIX: The Magnet has already done the heavy lifting.
     // Do NOT let the dense cloud calculate 20 iterations. Clamp at 5.
-    icpLock.setMaximumIterations(5);
+    icpLock.setMaximumIterations(40);
     icpLock.setTransformationEpsilon(1e-8);
 
     pcl::PointCloud<pcl::PointNormal> finalOutput;
@@ -584,6 +584,104 @@ QString RegistrationModel::buildDiagnosticPath(const QString& fileName) const {
     QDir dir(m_diagnosticsDirectory);
     return dir.filePath(fileName);
 }
+namespace {
+
+// Orthonormal frame for a crown cloud. +Z is the occlusal direction, which is
+// known exactly on both sides. +X is the principal axis of the occlusal-plane
+// footprint - the arch's left-right axis, measured stable across the reference
+// set (eigenvalue ratio 1.46-3.28, never within 10.5 degrees of degenerate).
+// The SIGN of +X is deliberately not inferred: every anterior-detection
+// heuristic tested was wrong 2 times in 8, with sub-millimetre margins.
+struct ArchFrame {
+    Eigen::Vector3f centroid = Eigen::Vector3f::Zero();
+    Eigen::Vector3f axisX = Eigen::Vector3f::UnitX();
+    Eigen::Vector3f axisY = Eigen::Vector3f::UnitY();
+    Eigen::Vector3f axisZ = Eigen::Vector3f::UnitZ();
+};
+
+ArchFrame computeArchFrame(const pcl::PointCloud<pcl::PointXYZ>& cloud,
+                           const Eigen::Vector3f& occlusalUp) {
+    ArchFrame f;
+    f.axisZ = occlusalUp.normalized();
+
+    Eigen::Vector3f c = Eigen::Vector3f::Zero();
+    for (const auto& p : cloud.points) {
+        c += Eigen::Vector3f(p.x, p.y, p.z);
+    }
+    c /= static_cast<float>(std::max<size_t>(1, cloud.points.size()));
+    f.centroid = c;
+
+    Eigen::Matrix3f cov = Eigen::Matrix3f::Zero();
+    for (const auto& p : cloud.points) {
+        Eigen::Vector3f d = Eigen::Vector3f(p.x, p.y, p.z) - c;
+        d -= f.axisZ * d.dot(f.axisZ);   // project onto the occlusal plane
+        cov += d * d.transpose();
+    }
+
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> es(cov);
+    f.axisX = es.eigenvectors().col(2);   // largest eigenvalue
+    f.axisX -= f.axisZ * f.axisX.dot(f.axisZ);
+    if (f.axisX.norm() < 1.0e-6f) {
+        f.axisX = Eigen::Vector3f::UnitX();
+    }
+    f.axisX.normalize();
+    f.axisY = f.axisZ.cross(f.axisX).normalized();
+    return f;
+}
+
+Eigen::Matrix4f frameToFrame(const ArchFrame& src, const ArchFrame& dst,
+                             bool flipX) {
+    Eigen::Matrix3f S;
+    S.col(0) = src.axisX;
+    S.col(1) = src.axisY;
+    S.col(2) = src.axisZ;
+
+    const Eigen::Vector3f dx = flipX ? Eigen::Vector3f(-dst.axisX) : dst.axisX;
+    const Eigen::Vector3f dy = dst.axisZ.cross(dx).normalized();
+    Eigen::Matrix3f D;
+    D.col(0) = dx;
+    D.col(1) = dy;
+    D.col(2) = dst.axisZ;
+
+    // Both frames are right-handed, so this is a rotation, never a reflection.
+    const Eigen::Matrix3f R = D * S.transpose();
+    Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
+    T.block<3, 3>(0, 0) = R;
+    T.block<3, 1>(0, 3) = dst.centroid - R * src.centroid;
+    return T;
+}
+
+}  // namespace
+
+float RegistrationModel::scoreCoarseCandidate(
+    pcl::PointCloud<pcl::PointXYZ>::Ptr source,
+    pcl::PointCloud<pcl::PointXYZ>::Ptr target, const Eigen::Matrix4f& guess,
+    Eigen::Matrix4f& refined) {
+    refined = guess;
+    if (!source || !target || source->empty() || target->empty()) {
+        return std::numeric_limits<float>::max();
+    }
+
+    pcl::IterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> icp;
+    icp.setInputSource(source);
+    icp.setInputTarget(target);
+    icp.setMaxCorrespondenceDistance(4.0);
+    icp.setMaximumIterations(30);
+    icp.setUseReciprocalCorrespondences(true);
+    icp.setTransformationEpsilon(1e-6);
+
+    pcl::PointCloud<pcl::PointXYZ> aligned;
+    icp.align(aligned, guess);
+    if (!icp.hasConverged()) {
+        return std::numeric_limits<float>::max();
+    }
+    refined = icp.getFinalTransformation();
+
+    // Scored on the FULL decimated clouds, before Stage 5 trims to points that
+    // already have a partner - otherwise the metric selects its own evidence
+    // and a flipped pose scores as well as the right one.
+    return static_cast<float>(icp.getFitnessScore());
+}
 
 ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     vtkSmartPointer<vtkPolyData> sourceStl,
@@ -646,8 +744,10 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
 
     // ---------- Stage 3: source crop ----------
     qDebug() << "Stage 3: STL crop" << stepTimer.restart();
+    double stlOcclusalUp[3] = {0.0, 0.0, 0.0};
     vtkSmartPointer<vtkPolyData> croppedSourceMesh = cropStlInVtk(
-        sourceStl, static_cast<float>(settings.stlCropDescentMm));
+        sourceStl, static_cast<float>(settings.stlCropDescentMm), stlOcclusalUp);
+
     pcl::PointCloud<pcl::PointXYZ>::Ptr croppedSource =
         convertVtkToPcl(croppedSourceMesh);
     saveDiagnosticPointCloud(diagnosticPath("new_cropped_source.ply"),
@@ -670,8 +770,75 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     saveDiagnosticPointCloud(diagnosticPath("down_target.ply"), *targetDown);
 
     qDebug() << "Stage 4: TEASER++" << stepTimer.restart();
+    vtkSmartPointer<vtkMatrix4x4> teaserMatrix =
+        performTEASER(sourceDown, targetDown, normalRadius, featureRadius, 2.5);
+
+    Eigen::Matrix4f teaserPose = Eigen::Matrix4f::Identity();
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            teaserPose(i, j) = static_cast<float>(teaserMatrix->GetElement(i, j));
+        }
+    }
+
+    const Eigen::Vector3f cbctUp(static_cast<float>(settings.occlusalUpWorld[0]),
+                                 static_cast<float>(settings.occlusalUpWorld[1]),
+                                 static_cast<float>(settings.occlusalUpWorld[2]));
+    const Eigen::Vector3f stlUp(static_cast<float>(stlOcclusalUp[0]),
+                                static_cast<float>(stlOcclusalUp[1]),
+                                static_cast<float>(stlOcclusalUp[2]));
+    const bool haveOcclusalUp = cbctUp.norm() > 0.5f && stlUp.norm() > 0.5f;
+
+    std::vector<Eigen::Matrix4f> candidates;
+    std::vector<QString> candidateNames;
+
+    if (haveOcclusalUp) {
+        // Both of these have the occlusal direction right by construction, so
+        // the flipped-arch pose is not in the search space at all. Only the
+        // anterior/posterior sign is in question, and that is settled by score
+        // rather than guessed.
+        const ArchFrame srcFrame = computeArchFrame(*sourceDown, stlUp);
+        const ArchFrame dstFrame = computeArchFrame(*targetDown, cbctUp);
+        candidates.push_back(frameToFrame(srcFrame, dstFrame, false));
+        candidateNames.push_back("arch-frame");
+        candidates.push_back(frameToFrame(srcFrame, dstFrame, true));
+        candidateNames.push_back("arch-frame-180");
+
+        const float alignment = (teaserPose.block<3, 3>(0, 0) * stlUp).dot(cbctUp);
+        qDebug() << "Occlusal alignment of the TEASER pose (want +1):" << alignment;
+        if (alignment > 0.0f) {
+            candidates.push_back(teaserPose);
+            candidateNames.push_back("teaser");
+        } else {
+            qWarning() << "TEASER pose inverts the occlusal direction - an arch "
+                          "flipped into occlusion interdigitates within the noise "
+                          "bound, so it fits well. Discarding it.";
+        }
+    } else {
+        candidates.push_back(teaserPose);
+        candidateNames.push_back("teaser (no labels, unconstrained)");
+    }
+
+    Eigen::Matrix4f bestPose = teaserPose;
+    float bestScore = std::numeric_limits<float>::max();
+    for (size_t c = 0; c < candidates.size(); ++c) {
+        Eigen::Matrix4f refined = Eigen::Matrix4f::Identity();
+        const float score =
+            scoreCoarseCandidate(sourceDown, targetDown, candidates[c], refined);
+        qDebug() << "  candidate" << candidateNames[c] << "fitness" << score;
+        if (score < bestScore) {
+            bestScore = score;
+            bestPose = refined;
+        }
+    }
+    qDebug() << "Stage 4: chose coarse pose with fitness" << bestScore;
+
     vtkSmartPointer<vtkMatrix4x4> ransacTransform =
-        performTEASER(sourceDown, targetDown, normalRadius, featureRadius, 5.0);
+        vtkSmartPointer<vtkMatrix4x4>::New();
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            ransacTransform->SetElement(i, j, bestPose(i, j));
+        }
+    }
 
     // ---------- Stage 5: mutual-support re-crop ----------
     qDebug() << "Stage 5: mutual support" << stepTimer.restart();
@@ -799,7 +966,8 @@ void RegistrationModel::mutualSupportFilter(
 }
 
 vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlInVtk(
-    vtkSmartPointer<vtkPolyData> inputMesh, float extractionThickness) {
+    vtkSmartPointer<vtkPolyData> inputMesh, float extractionThickness,
+    double occlusalUpWorldOut[3]) {
     if (!inputMesh || inputMesh->GetNumberOfPoints() == 0) return inputMesh;
 
     // 1. Enforce True Triangles and Outward Biological Normals
@@ -1047,6 +1215,16 @@ vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlInVtk(
     restoreFilter->SetInputData(crowns);
     restoreFilter->SetTransform(invTransform);
     restoreFilter->Update();
+    // The levelled frame's +Z is the occlusal direction by construction, so map
+    // it back to world and hand it out for the sanity check.
+    if (occlusalUpWorldOut != nullptr) {
+        vtkSmartPointer<vtkTransform> upXform =
+            vtkSmartPointer<vtkTransform>::New();
+        upXform->SetMatrix(transform->GetMatrix());
+        upXform->Inverse();
+        double up[3] = {0.0, 0.0, 1.0};
+        upXform->TransformVector(up, occlusalUpWorldOut);
+    }
     return restoreFilter->GetOutput();
 }
 

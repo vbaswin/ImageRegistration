@@ -35,6 +35,10 @@ struct RegistrationSettings {
     double thresholdMin = 1800.0;
     double thresholdMax = 6000.0;
 
+    // Filled by the engine from the tooth labels: unit vector from crest toward
+    // crowns in the target volume's frame. All zeros when unknown (fallback).
+    double occlusalUpWorld[3] = {0.0, 0.0, 0.0};
+
     // Stage 3: how far below each occlusal cell's own top the STL is kept.
     // Deliberately generous - Stage 5 does the exact trimming.
     double stlCropDescentMm = 10.0;

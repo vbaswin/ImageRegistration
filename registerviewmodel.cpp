@@ -69,6 +69,8 @@ ImageRegistration::RegistrationResult RegisterViewModel::performRegistration(
     settings.thresholdMax = 6000.0;
     settings.imageAlreadyThresholded = false;
     settings.enableDiagnostics = false;
+    settings.enableDiagnostics = true;
+    settings.diagnosticsDirectory = "D:/Aswin/ImageRegistration-main/ImageRegistration-main/debug_dump";  // must already exist
 
     ImageRegistration::RegistrationResult result =
         m_registrationEngine.registerStlToImage(input, settings);

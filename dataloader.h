@@ -74,6 +74,7 @@ private:
     vtkSmartPointer<vtkPiecewiseFunction> m_opacityPiecewiseFunction;
     vtkSmartPointer<vtkColorTransferFunction> m_colorTransferFunction;
     vtkSmartPointer<vtkVolumeProperty> m_prop;
+    vtkSmartPointer<vtkPiecewiseFunction> m_gradientOpacityFunction;
 
     // isosurface extraction
     vtkNew<vtkImageGaussianSmooth> m_surfaceAntiAliasFilter;

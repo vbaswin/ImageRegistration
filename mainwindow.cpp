@@ -320,6 +320,19 @@ void MainWindow::setupData() {
     // Right view is a direct volume rendering of the raw scalars, so the
     // transfer functions (not an isovalue) decide what is visible.
     m_dicomMapper->SetBlendModeToComposite();
+
+    // SampleDistance defaults to 1.0 mm, which is 2.3x the 0.4286 mm voxel -
+    // that undersampling along each ray is what produces the woven texture
+    // across the bone. AutoAdjustSampleDistances then degrades it further
+    // whenever the camera moves.
+    m_dicomMapper->SetAutoAdjustSampleDistances(0);
+    m_dicomMapper->SetSampleDistance(0.2f);      // ~half a voxel
+    m_dicomMapper->SetImageSampleDistance(1.0f); // one ray per pixel
+
+    // Randomises each ray's start offset, which breaks up the residual banding
+    // that a fixed step size leaves behind.
+    m_dicomMapper->SetUseJittering(1);
+
     m_dicomVolume->SetMapper(m_dicomMapper);
     m_dicomVolume->SetProperty(m_regVM->getVolProps());
 

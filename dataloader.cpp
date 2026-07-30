@@ -29,25 +29,25 @@ DataLoader::DataLoader(QObject *parent)
 {
     m_opacityPiecewiseFunction = vtkSmartPointer<vtkPiecewiseFunction>::New();
     m_colorTransferFunction = vtkSmartPointer<vtkColorTransferFunction>::New();
+    m_gradientOpacityFunction = vtkSmartPointer<vtkPiecewiseFunction>::New();
 
     m_prop = vtkSmartPointer<vtkVolumeProperty>::New();
     m_isoProp = vtkSmartPointer<vtkProperty>::New();
 
-    // 1. Turn on shading (Absolutely required for 3D depth)
     m_prop->ShadeOn();
+    m_prop->SetInterpolationTypeToLinear();
 
-    // 2. Ambient light (Keep low so the dark brown shadows we set earlier stay dark)
-    m_prop->SetAmbient(0.15);
+    // Specular 0.45 at power 70 turns per-voxel noise into glitter - it is the
+    // second big contributor to the rugged look. CBCT wants a matte surface,
+    // with the lost contrast made up in ambient.
+    m_prop->SetAmbient(0.25);
+    m_prop->SetDiffuse(0.75);
+    m_prop->SetSpecular(0.12);
+    m_prop->SetSpecularPower(15.0);
 
-    // 3. Diffuse light (How much the main color shows up when hit by light)
-    m_prop->SetDiffuse(0.80);
-
-    // 4. Specular light (This creates the bright, glossy "shiny" reflections on the metal and bone edges)
-    m_prop->SetSpecular(0.45);
-
-    // 5. Specular Power (How sharp/pinpoint the shiny reflection is. Higher = glossier/more metallic)
-    m_prop->SetSpecularPower(70.0);
-    // m_prop->SetInterpolationTypeToNearest();
+    // Opacity is defined per unit distance, so pinning it to the voxel size
+    // keeps the accumulated opacity independent of the ray step above.
+    m_prop->SetScalarOpacityUnitDistance(0.43);
 
     m_isoProp->SetOpacity(1.0);
     m_isoProp->SetAmbient(0.1);
@@ -117,6 +117,15 @@ void DataLoader::setupTransferFunctions()
     // isoSurface properties
     // m_isoProp->SetColor(255.0 / 255.0, 255.0 / 255.0, 255.0 / 255.0);
     m_isoProp->SetColor(1.0, 0.0, 0.0);
+
+    // CBCT noise sits in low-gradient regions; genuine surfaces have a high
+    // gradient. Fading out the former is the single biggest win against the
+    // speckle, and unlike smoothing it costs no memory and blurs no edges.
+    m_gradientOpacityFunction->RemoveAllPoints();
+    m_gradientOpacityFunction->AddPoint(0.0, 0.0);
+    m_gradientOpacityFunction->AddPoint(40.0, 0.35);
+    m_gradientOpacityFunction->AddPoint(150.0, 1.0);
+    m_prop->SetGradientOpacity(m_gradientOpacityFunction);
 }
 bool DataLoader::loadStl(const QString &filePath)
 {

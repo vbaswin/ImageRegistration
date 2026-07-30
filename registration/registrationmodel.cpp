@@ -878,6 +878,58 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     result.success = true;
     result.message = "Registration completed.";
 
+    // ---- residual report ----
+    // TARGET -> SOURCE. The other direction is meaningless here: the STL crop
+    // keeps ~10 mm of descent and so includes gingiva, which the crest cut
+    // deliberately excluded on the CBCT side, so about half the source points
+    // have no counterpart by construction and simply inflate the tail.
+    {
+        Eigen::Matrix4f finalPose = Eigen::Matrix4f::Identity();
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                finalPose(i, j) =
+                    static_cast<float>(absoluteLockedTransform->GetElement(i, j));
+            }
+        }
+
+        pcl::PointCloud<pcl::PointXYZ>::Ptr placed(
+            new pcl::PointCloud<pcl::PointXYZ>());
+        pcl::transformPointCloud(*croppedSource, *placed, finalPose);
+
+        pcl::search::KdTree<pcl::PointXYZ> tree;
+        tree.setInputCloud(placed);
+
+        std::vector<float> res;
+        res.reserve(coarseTarget->points.size());
+        std::vector<int> idx(1);
+        std::vector<float> sq(1);
+        for (const auto& p : coarseTarget->points) {
+            if (tree.nearestKSearch(p, 1, idx, sq) > 0) {
+                res.push_back(std::sqrt(sq[0]));
+            }
+        }
+
+        if (!res.empty()) {
+            std::sort(res.begin(), res.end());
+            auto q = [&res](double f) {
+                return res[static_cast<size_t>(f * (res.size() - 1))];
+            };
+            double sum2 = 0.0;
+            int u03 = 0, u05 = 0, u10 = 0;
+            for (const float r : res) {
+                sum2 += static_cast<double>(r) * r;
+                if (r < 0.3f) ++u03;
+                if (r < 0.5f) ++u05;
+                if (r < 1.0f) ++u10;
+            }
+            qDebug() << "Residual CBCT->STL mm: RMS" << std::sqrt(sum2 / res.size())
+                     << "P50" << q(0.50) << "P90" << q(0.90) << "P99" << q(0.99)
+                     << "| <0.3mm" << (100.0 * u03 / res.size())
+                     << "% <0.5mm" << (100.0 * u05 / res.size())
+                     << "% <1.0mm" << (100.0 * u10 / res.size()) << "%";
+        }
+    }
+
     return result;
 }
 

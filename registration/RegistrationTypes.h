@@ -22,10 +22,13 @@ struct RegistrationInput {
 };
 
 struct RegistrationSettings {
-    // Contour value for the full-jaw surface. With a masked volume this is a
-    // weak knob: background is a constant, so a wide band of values lands on
-    // nearly the same boundary.
-    double fullJawIsoValue = 400.0;
+    // Calibrated, not guessed. The masked volume steps from tooth to -1000 in a
+    // single voxel, so this positions the contour WITHIN that voxel rather than
+    // selecting a tissue. Swept against the CBCT->STL residual: 400 leaves the
+    // pulp chamber below the isovalue and so contours a spurious surface inside
+    // every tooth (P50 1.39 mm); below -300 the surface pins to the flat mask
+    // face and the normals degrade (P50 0.35 mm at -900). -300 is the minimum.
+    double fullJawIsoValue = -300.0;
 
     // ---- fallback path only (no label file) ----
     // Retained because the label file carries a temp_ prefix and may be treated

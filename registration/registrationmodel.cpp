@@ -24,6 +24,7 @@
 #include <pcl/segmentation/extract_clusters.h>
 #include <pcl/segmentation/sac_segmentation.h>
 #include <pcl/surface/mls.h>
+#include <pcl/registration/correspondence_rejection_trimmed.h>
 #include <teaser/fpfh.h>
 #include <teaser/matcher.h>
 #include <teaser/registration.h>
@@ -428,102 +429,95 @@ RegistrationModel::applyMorphologicalClosing(
 
 
 // ==========================================================
-// UTILITY: Cascaded (Two-Stage Multi-Resolution) High-Fidelity ICP
+// UTILITY: Annealed, trimmed ICP
 // ==========================================================
+namespace {
+
+struct IcpStage {
+    float gate;      // max correspondence distance, mm
+    float overlap;   // trimmed-ICP overlap ratio
+    bool useFine;    // full-resolution clouds rather than the decimated ones
+};
+
+// Wide enough at the top to absorb a coarse pose starting ~4 mm out, tight
+// enough at the bottom to seat cusps. The overlap ratio tightens alongside it:
+// about half the CBCT crown surface has no counterpart in an intraoral scan at
+// all - subgingival below the gum margin, and interproximal where the scanner
+// cannot reach into a tight contact - and those pairs have to be shed rather
+// than fitted. Stage 5 cannot shed them, because the STL's gingival surface
+// sits within its radius of the subgingival root surface.
+const IcpStage kIcpSchedule[] = {
+    {10.0f, 0.85f, false},
+    {5.0f, 0.75f, false},
+    {3.0f, 0.65f, false},
+    {2.0f, 0.45f, true},    // was 0.60
+    {1.2f, 0.40f, true},    // was 0.55
+    {0.8f, 0.40f, true},    // was 0.55
+};
+
+}  // namespace
+
 vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performICPWithNormals(
     pcl::PointCloud<pcl::PointNormal>::Ptr coarseSourceNormals,
     pcl::PointCloud<pcl::PointNormal>::Ptr coarseTargetNormals,
     pcl::PointCloud<pcl::PointNormal>::Ptr fineSourceNormals,
     pcl::PointCloud<pcl::PointNormal>::Ptr fineTargetNormals,
     vtkSmartPointer<vtkMatrix4x4> ransacTransform) {
-    // 1. Convert initial pose to Eigen Matrix
-    Eigen::Matrix4f eigenInitial = Eigen::Matrix4f::Identity();
+    Eigen::Matrix4f pose = Eigen::Matrix4f::Identity();
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 4; ++j) {
-            eigenInitial(i, j) = ransacTransform->GetElement(i, j);
+            pose(i, j) = static_cast<float>(ransacTransform->GetElement(i, j));
         }
     }
 
-    // 2. Apply initial RANSAC orientation to BOTH the coarse and fine source
-    // clouds
-    pcl::PointCloud<pcl::PointNormal>::Ptr alignedCoarseSource(
-        new pcl::PointCloud<pcl::PointNormal>());
-    pcl::transformPointCloudWithNormals(*coarseSourceNormals,
-                                        *alignedCoarseSource, eigenInitial);
+    qDebug() << "=== Annealed trimmed ICP ===";
+    for (const IcpStage& stage : kIcpSchedule) {
+        pcl::PointCloud<pcl::PointNormal>::Ptr src =
+            stage.useFine ? fineSourceNormals : coarseSourceNormals;
+        pcl::PointCloud<pcl::PointNormal>::Ptr tgt =
+            stage.useFine ? fineTargetNormals : coarseTargetNormals;
+        if (!src || !tgt || src->empty() || tgt->empty()) {
+            continue;
+        }
 
-    pcl::PointCloud<pcl::PointNormal>::Ptr alignedFineSource(
-        new pcl::PointCloud<pcl::PointNormal>());
-    pcl::transformPointCloudWithNormals(*fineSourceNormals, *alignedFineSource,
-                                        eigenInitial);
+        pcl::IterativeClosestPointWithNormals<pcl::PointNormal, pcl::PointNormal>
+            icp;
+        icp.setInputSource(src);
+        icp.setInputTarget(tgt);
+        icp.setMaxCorrespondenceDistance(stage.gate);
+        icp.setMaximumIterations(30);
+        icp.setUseReciprocalCorrespondences(true);
+        icp.setTransformationEpsilon(1e-9);
 
-    // ==========================================================
-    // STAGE 1: "The Magnet" (Executes FAST on Coarse points)
-    // ==========================================================
-    pcl::IterativeClosestPoint<pcl::PointNormal, pcl::PointNormal> icpMagnet;
-    icpMagnet.setInputSource(alignedCoarseSource);
-    icpMagnet.setInputTarget(coarseTargetNormals);
+        pcl::registration::CorrespondenceRejectorTrimmed::Ptr trim(
+            new pcl::registration::CorrespondenceRejectorTrimmed);
+        trim->setOverlapRatio(stage.overlap);
+        trim->setMinCorrespondences(200);
+        icp.addCorrespondenceRejector(trim);
 
-    // CONSTRAINT 1: Allow 5.0mm spatial reach to pull the models together.
-    icpMagnet.setMaxCorrespondenceDistance(5.0f);
-    // CONSTRAINT 2: Symmetry drastically prevents sliding.
-    icpMagnet.setUseReciprocalCorrespondences(true);
-    icpMagnet.setMaximumIterations(20);
-    icpMagnet.setTransformationEpsilon(1e-6);
+        pcl::PointCloud<pcl::PointNormal> aligned;
+        icp.align(aligned, pose);
 
-    pcl::PointCloud<pcl::PointNormal>::Ptr intermediateCoarseSource(
-        new pcl::PointCloud<pcl::PointNormal>());
-    icpMagnet.align(*intermediateCoarseSource);
+        if (!icp.hasConverged()) {
+            qWarning() << "  gate" << stage.gate
+                       << "did not converge - keeping the previous pose";
+            continue;
+        }
 
-    Eigen::Matrix4f magnetMatrix = icpMagnet.getFinalTransformation();
+        // align(out, guess) folds the guess in, so this is the total transform.
+        pose = icp.getFinalTransformation();
+        qDebug() << "  gate" << stage.gate << "overlap" << stage.overlap
+                 << (stage.useFine ? "fine" : "coarse") << "-> fitness"
+                 << icp.getFitnessScore();
+    }
 
-    // 3. Mathematically advance the pure HIGH-RESOLUTION cloud using the Stage
-    // 1 Matrix
-    pcl::PointCloud<pcl::PointNormal>::Ptr intermediateFineSource(
-        new pcl::PointCloud<pcl::PointNormal>());
-    pcl::transformPointCloudWithNormals(*alignedFineSource,
-                                        *intermediateFineSource, magnetMatrix);
-
-    // ==========================================================
-    // STAGE 2: "The Micro-Lock" (Executes precise lock on Fine points)
-    // ==========================================================
-    pcl::IterativeClosestPointWithNormals<pcl::PointNormal, pcl::PointNormal>
-        icpLock;
-    icpLock.setInputSource(intermediateFineSource);
-    icpLock.setInputTarget(fineTargetNormals);
-
-    // STRICT CONSTRAINT: Cut correspondence distance right down for
-    // micro-grooves.
-    icpLock.setMaxCorrespondenceDistance(2.0f);
-    icpLock.setUseReciprocalCorrespondences(true);
-
-    // ARCHITECTURAL SPEED FIX: The Magnet has already done the heavy lifting.
-    // Do NOT let the dense cloud calculate 20 iterations. Clamp at 5.
-    icpLock.setMaximumIterations(40);
-    icpLock.setTransformationEpsilon(1e-8);
-
-    pcl::PointCloud<pcl::PointNormal> finalOutput;
-    icpLock.align(finalOutput);
-
-    Eigen::Matrix4f lockMatrix = icpLock.getFinalTransformation();
-
-    // 4. Matrix Multiplication: Combine all phases sequentially
-    Eigen::Matrix4f absoluteEigen = lockMatrix * magnetMatrix * eigenInitial;
-
-    // 5. Convert Absolute mathematically locked Transform back to VTK
     vtkSmartPointer<vtkMatrix4x4> finalVtkTrans =
         vtkSmartPointer<vtkMatrix4x4>::New();
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 4; ++j) {
-            finalVtkTrans->SetElement(i, j, absoluteEigen(i, j));
+            finalVtkTrans->SetElement(i, j, pose(i, j));
         }
     }
-
-    qDebug() << "=== Cascaded Multi-Resolution ICP Convergence ===";
-    qDebug() << "Coarse Magnet (Stage 1) Converged:" << icpMagnet.hasConverged()
-             << " | Score:" << icpMagnet.getFitnessScore();
-    qDebug() << "Fine Lock (Stage 2) Converged:" << icpLock.hasConverged()
-             << " | Score:" << icpLock.getFitnessScore();
-
     return finalVtkTrans;
 }
 

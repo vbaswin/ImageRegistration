@@ -31,8 +31,10 @@ public:
 
     ImageRegistration::RegistrationResult computeTransform(
         vtkSmartPointer<vtkPolyData> sourceStl,
-        vtkSmartPointer<vtkPolyData> targetEnamel,
-        vtkSmartPointer<vtkPolyData> targetEntireJaw);
+        vtkSmartPointer<vtkPolyData> targetTeeth,
+        vtkSmartPointer<vtkPolyData> targetEntireJaw,
+        bool teethFromLabels,
+        const ImageRegistration::RegistrationSettings& settings);
 
     void saveDiagnosticCrop(vtkSmartPointer<vtkPolyData> inputStl,
                             const QString& outputPath);
@@ -49,11 +51,26 @@ public:
     vtkSmartPointer<vtkPolyData> cropStlInVtk(
         vtkSmartPointer<vtkPolyData> inputMesh, float extractionThickness);
 
+    // Stage 3. Keeps, for every ~2 mm occlusal cell, everything within
+    // `descentBudget` of that cell's OWN top - so no arch sector is starved by
+    // a single flat plane hung off one outlier vertex. Reachability is by
+    // monotone descent from per-tooth local maxima, which cannot arrive at the
+    // palate: getting there means descending past the gingival margin and then
+    // ascending the palatal slope.
+    vtkSmartPointer<vtkPolyData> selectByMonotoneDescent(
+        vtkPolyData* leveledMesh, float descentBudget, float cellSize);
+
+    // Stage 5. Once both clouds share a frame, keep only the points that have a
+    // partner in the other cloud - the honest overlap, with no estimate.
+    void mutualSupportFilter(pcl::PointCloud<pcl::PointXYZ>::Ptr sourceCloud,
+                             pcl::PointCloud<pcl::PointXYZ>::Ptr targetCloud,
+                             vtkMatrix4x4* coarseTransform, float radius,
+                             pcl::PointCloud<pcl::PointXYZ>::Ptr& sourceOut,
+                             pcl::PointCloud<pcl::PointXYZ>::Ptr& targetOut);
+
     pcl::PointCloud<pcl::PointXYZ>::Ptr applyMorphologicalClosing(
         pcl::PointCloud<pcl::PointXYZ>::Ptr inputCloud, float closingRadius,
         float voxelResolution);
-    pcl::PointCloud<pcl::PointXYZ>::Ptr extractTeethRegion(
-        pcl::PointCloud<pcl::PointXYZ>::Ptr inputCloud, bool, float);
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr convertVtkToPcl(
         vtkSmartPointer<vtkPolyData> polyData);

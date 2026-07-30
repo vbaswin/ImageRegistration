@@ -19,8 +19,8 @@ public:
  // The volume exactly as it came off the reader - no thresholding, no
  // smoothing. This is what the right-hand renderer displays.
  vtkSmartPointer<vtkImageData> getRawDicomData();
- vtkSmartPointer<vtkPolyData> getSurfaceData(double contourValue);
  vtkSmartPointer<vtkPolyData> getRawSurfaceData(double contourValue);
+ QString labelStatus() const;
  vtkSmartPointer<vtkVolumeProperty> getVolProps();
  vtkSmartPointer<vtkProperty> getSurfaceProps();
 

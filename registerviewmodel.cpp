@@ -1,4 +1,6 @@
 #include "registerviewmodel.h"
+#include <QCoreApplication>
+#include <QDir>
 
 RegisterViewModel::RegisterViewModel(std::shared_ptr<DataLoader> dl,
                                      QObject* parent)
@@ -19,15 +21,15 @@ vtkSmartPointer<vtkImageData> RegisterViewModel::getRawDicomData()
     return m_dataLoader->getDicomDataNoFilter();
 }
 
-vtkSmartPointer<vtkPolyData> RegisterViewModel::getSurfaceData(double contourValue)
-{
-    return m_dataLoader->getSurfaceData(contourValue);
-}
-
 vtkSmartPointer<vtkPolyData> RegisterViewModel::getRawSurfaceData(
     double contourValue) {
     return m_dataLoader->getRawSurfaceData(contourValue);
 }
+
+QString RegisterViewModel::labelStatus() const {
+    return m_dataLoader->labelStatus();
+}
+
 
 vtkSmartPointer<vtkVolumeProperty> RegisterViewModel::getVolProps()
 {
@@ -61,16 +63,19 @@ ImageRegistration::RegistrationResult RegisterViewModel::performRegistration(
     ImageRegistration::RegistrationInput input;
     input.sourceStl = getStlData();
     input.targetImage = m_dataLoader->getDicomDataNoFilter();
+    input.toothLabels = m_dataLoader->toothLabels();
 
     ImageRegistration::RegistrationSettings settings;
-    settings.enamelIsoValue = enamelIso;
     settings.fullJawIsoValue = fullJawIso;
-    settings.thresholdMin = 1800.0;
-    settings.thresholdMax = 6000.0;
+    // Fallback-only; ignored when input.toothLabels is set.
+    settings.enamelIsoValue = enamelIso;
     settings.imageAlreadyThresholded = false;
-    settings.enableDiagnostics = false;
     settings.enableDiagnostics = true;
-    settings.diagnosticsDirectory = "D:/Aswin/ImageRegistration-main/ImageRegistration-main/debug_dump";  // must already exist
+    settings.diagnosticsDirectory =
+        QDir(QCoreApplication::applicationDirPath())
+            .filePath("debug_dump")
+            .toStdString();
+    QDir().mkpath(QString::fromStdString(settings.diagnosticsDirectory));
 
     ImageRegistration::RegistrationResult result =
         m_registrationEngine.registerStlToImage(input, settings);

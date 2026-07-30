@@ -16,6 +16,7 @@
 
 #include "vtkFlyingEdges3D.h"
 #include "vtkSTLReader.h"
+#include "registration/toothlabelvolume.h"
 
 class DataLoader : public QObject
 {
@@ -37,14 +38,20 @@ public:
 
     bool hasStl() const;
     bool hasDicom() const;
-    // bool loadCbct(QString &filePath);
+    bool hasToothLabels() const;
+
+    // Null until a DICOM folder with a usable temp_seg_5class.nii.gz is loaded.
+    std::shared_ptr<ImageRegistration::ToothLabelVolume> toothLabels() const;
+
+    // Human-readable outcome of the last label-loading attempt.
+    QString labelStatus() const;
+
     vtkSmartPointer<vtkPolyData> getStlData();
     vtkSmartPointer<vtkImageData> getDicomData();
     vtkSmartPointer<vtkImageData> getDicomDataNoFilter();
     vtkSmartPointer<vtkVolumeProperty> getVolProps();
 
     vtkSmartPointer<vtkPolyData> getRawSurfaceData(double contourValue);
-    vtkSmartPointer<vtkPolyData> getSurfaceData(double contourValue);
     vtkSmartPointer<vtkProperty> getSurfaceProps();
 signals:
     void stlLoaded();
@@ -54,6 +61,9 @@ private:
     vtkSmartPointer<vtkPolyData> m_stlData;
     vtkSmartPointer<vtkImageData> m_dicomData;
     vtkSmartPointer<vtkImageData> m_dicomDataNoFilter;
+
+    std::shared_ptr<ImageRegistration::ToothLabelVolume> m_toothLabels;
+    QString m_labelStatus;
 
     // Readers are now created fresh inside loadStl()/loadDicom() so that no
     // pipeline state survives between loads and no member aliases a reader's

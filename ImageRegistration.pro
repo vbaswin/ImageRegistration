@@ -17,6 +17,7 @@ SOURCES += \
     registerviewmodel.cpp \
     registration/dentalregistrationengine.cpp \
     registration/registrationpointevaluator.cpp \
+    registration/toothlabelvolume.cpp \
     registration/vtkimagesurfaceextractor.cpp \
     registration/registrationmodel.cpp
 
@@ -28,6 +29,7 @@ HEADERS += \
     registration/RegistrationTypes.h \
     registration/dentalregistrationengine.h \
     registration/registrationpointevaluator.h \
+    registration/toothlabelvolume.h \
     registration/vtkimagesurfaceextractor.h \
     registration/registrationmodel.h
 

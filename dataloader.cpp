@@ -197,31 +197,26 @@ bool DataLoader::loadDicom(const QString &folderPath)
         return false;
     }
 
-    // --- Teeth Isolation Guardrail ---
-    // SetInputData (not SetInputConnection) so the thresholder does not hold a
-    // live pipeline link to a reader that is about to be destroyed.
-    vtkNew<vtkImageThreshold> thresholder;
-    thresholder->SetInputData(raw);
-    thresholder->ThresholdBetween(1800.0, 6000.0);
-    thresholder->ReplaceOutOn();
-    thresholder->SetOutValue(-1000);
-    thresholder->Update();
-
-    vtkImageData *filtered = thresholder->GetOutput();
-    if (filtered == nullptr || filtered->GetNumberOfPoints() == 0) {
-        qWarning() << "Threshold stage produced no points.";
-        return false;
-    }
-
-    // DeepCopy both so nothing aliases reader/thresholder internals.
+    // The 1800-6000 threshold that used to live here fed m_dicomData, which no
+    // consumer reads: the right-hand view renders m_dicomDataNoFilter and
+    // registration takes it too. Building a second 233 MB copy to threshold it
+    // at a number that does not generalise bought nothing.
     vtkSmartPointer<vtkImageData> freshRaw = vtkSmartPointer<vtkImageData>::New();
     freshRaw->DeepCopy(raw);
-    vtkSmartPointer<vtkImageData> freshFiltered = vtkSmartPointer<vtkImageData>::New();
-    freshFiltered->DeepCopy(filtered);
 
-    // Commit only after everything succeeded — a failed load never corrupts state.
+    // Commit only after everything succeeded - a failed load never corrupts state.
     m_dicomDataNoFilter = freshRaw;
-    m_dicomData = freshFiltered;
+    m_dicomData = freshRaw;
+
+    // Stage 0: the CNN already separated teeth from bone; pick that up if the
+    // pipeline left the file behind. Never fatal - a failure just means the
+    // engine falls back to the threshold path.
+    m_toothLabels.reset();
+    std::string labelReport;
+    m_toothLabels = ImageRegistration::ToothLabelVolume::loadFor(
+        folderPath.toStdString(), m_dicomDataNoFilter, &labelReport);
+    m_labelStatus = QString::fromStdString(labelReport);
+    qDebug().noquote() << "Tooth labels:" << m_labelStatus;
 
     double range[2];
     m_dicomData->GetScalarRange(range);
@@ -296,14 +291,15 @@ double DataLoader::suggestVolumeRangeShift() const
     return range[0] + 1000.0;
 }
 
-vtkSmartPointer<vtkPolyData> DataLoader::getSurfaceData(double contourValue) {
-    return ImageRegistration::VtkImageSurfaceExtractor::
-        extractThresholdedSurface(m_dicomDataNoFilter, 1800.0, 6000.0,
-                                  contourValue);
+bool DataLoader::hasToothLabels() const { return m_toothLabels != nullptr; }
+
+std::shared_ptr<ImageRegistration::ToothLabelVolume> DataLoader::toothLabels() const {
+    return m_toothLabels;
 }
 
-vtkSmartPointer<vtkPolyData> DataLoader::getRawSurfaceData(
-    double contourValue) {
+QString DataLoader::labelStatus() const { return m_labelStatus; }
+
+vtkSmartPointer<vtkPolyData> DataLoader::getRawSurfaceData(double contourValue) {
     return ImageRegistration::VtkImageSurfaceExtractor::extractRawSurface(
         m_dicomDataNoFilter, contourValue);
 }

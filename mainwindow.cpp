@@ -81,9 +81,10 @@ void MainWindow::setupUI()
     m_enamelIsoSpin->setSingleStep(50);
     m_enamelIsoSpin->setValue(400);
     m_enamelIsoSpin->setToolTip(
-        "Contour value for the enamel target surface, taken from the image\n"
-        "after it is thresholded to 1800-6000. The engine's own default is\n"
-        "1800.");
+        "Fallback only. Used when no temp_seg_5class.nii.gz sits beside the\n"
+        "DICOM folder, in which case the teeth are located by thresholding the\n"
+        "image to 1800-6000 and contouring at this value. When tooth labels\n"
+        "load, this control has no effect.");
 
     m_fullJawIsoSpin = new QSpinBox(m_rightControlsWidget);
     m_fullJawIsoSpin->setRange(-1000, 6000);
@@ -153,7 +154,7 @@ void MainWindow::setupUI()
     vLayout->addWidget(m_selectPointsBtn);
     vLayout->addWidget(m_clearSelectPointsBtn);
     vLayout->addSpacing(12);
-    addFieldRow("Enamel isovalue", m_enamelIsoSpin);
+    addFieldRow("Enamel isovalue (fallback)", m_enamelIsoSpin);
     addFieldRow("Full jaw isovalue", m_fullJawIsoSpin);
     vLayout->addSpacing(12);
     addFieldRow("Volume range shift", m_rangeShiftSpin);
@@ -441,6 +442,8 @@ void MainWindow::onLoadDicomClicked() {
     applySuggestedRangeShift();
     refreshScene(true);
     updateControlsEnabled();
+
+    qDebug().noquote() << m_regVM->labelStatus();
     showRmsMessage(m_regVM->hasStl() ? "Ready - run Auto Register"
                                      : "Now load an STL file");
 }

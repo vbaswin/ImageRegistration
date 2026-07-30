@@ -39,7 +39,14 @@
 #include <pcl/filters/impl/extract_indices.hpp>
 #include <queue>
 #include <unordered_set>
+#include <limits>
 #include <vector>
+#include <vtkIdList.h>
+#include <vtkPoints.h>
+#include <vtkCellArray.h>
+#include <vtkIdList.h>
+#include <vtkNew.h>
+#include <vtkPoints.h>
 
 RegistrationModel::RegistrationModel(QObject *parent)
     : QObject{parent}
@@ -419,196 +426,6 @@ RegistrationModel::applyMorphologicalClosing(
     return outputCloud;
 }
 
-pcl::PointCloud<pcl::PointXYZ>::Ptr RegistrationModel::extractTeethRegion(
-    pcl::PointCloud<pcl::PointXYZ>::Ptr inputCloud, bool isFullJaw,
-    float extractionThickness) {
-    if (!inputCloud || inputCloud->empty()) {
-        qWarning() << "Input cloud empty.";
-        return inputCloud;
-    }
-
-    // ==========================================================
-    // PHASE 1: Modality-Tuned Processing
-    // ==========================================================
-    // CBCT gets aggressive 1.5mm sanding; STL gets high-fidelity 1.0mm
-    // downsampling
-    float leafParam = isFullJaw ? 1.5f : 1.0f;
-
-    pcl::PointCloud<pcl::PointXYZ>::Ptr downsampledCloud(
-        new pcl::PointCloud<pcl::PointXYZ>());
-    pcl::VoxelGrid<pcl::PointXYZ> grid;
-    grid.setLeafSize(leafParam, leafParam, leafParam);
-    grid.setInputCloud(inputCloud);
-    grid.filter(*downsampledCloud);
-
-    pcl::search::KdTree<pcl::PointXYZ>::Ptr mls_tree(
-        new pcl::search::KdTree<pcl::PointXYZ>);
-    pcl::PointCloud<pcl::PointXYZ>::Ptr smoothProxy(
-        new pcl::PointCloud<pcl::PointXYZ>());
-    pcl::MovingLeastSquares<pcl::PointXYZ, pcl::PointXYZ> mls;
-    mls.setComputeNormals(false);
-    mls.setInputCloud(downsampledCloud);
-    mls.setPolynomialOrder(1);
-    mls.setSearchMethod(mls_tree);
-    mls.setSearchRadius(isFullJaw ? 4.0 : 1.5);
-    mls.process(*smoothProxy);
-
-    // ==========================================================
-    // PHASE 2: The "Disposable Compass" Quarantine
-    // ==========================================================
-    pcl::PointCloud<pcl::PointXYZ>::Ptr coreCloud(
-        new pcl::PointCloud<pcl::PointXYZ>());
-
-    Eigen::Vector4f global_centroid;
-    pcl::compute3DCentroid(*smoothProxy, global_centroid);
-    float coreRadiusSq = 45.0f * 45.0f;
-
-    for (const auto& pt : smoothProxy->points) {
-        float distSq =
-            (pt.x - global_centroid.x()) * (pt.x - global_centroid.x()) +
-            (pt.y - global_centroid.y()) * (pt.y - global_centroid.y()) +
-            (pt.z - global_centroid.z()) * (pt.z - global_centroid.z());
-
-        if (distSq < coreRadiusSq) {
-            coreCloud->points.push_back(pt);
-        }
-    }
-    if (coreCloud->points.size() < 100) {
-        coreCloud = smoothProxy;  // Failsafe
-    }
-
-    // ==========================================================
-    // PHASE 3: Curvature & RANSAC Plane Target Lock
-    // ==========================================================
-    pcl::NormalEstimationOMP<pcl::PointXYZ, pcl::PointNormal> ne;
-    pcl::search::KdTree<pcl::PointXYZ>::Ptr tree(
-        new pcl::search::KdTree<pcl::PointXYZ>());
-    ne.setInputCloud(coreCloud);
-    ne.setSearchMethod(tree);
-    ne.setRadiusSearch(isFullJaw ? 4.0 : 2.0);
-
-    pcl::PointCloud<pcl::PointNormal>::Ptr normals(
-        new pcl::PointCloud<pcl::PointNormal>());
-    ne.compute(*normals);
-
-    pcl::PointCloud<pcl::PointXYZ>::Ptr roughCloud(
-        new pcl::PointCloud<pcl::PointXYZ>());
-    float curveThreshold = isFullJaw ? 0.04f : 0.02f;
-
-    for (size_t i = 0; i < coreCloud->points.size(); ++i) {
-        if (normals->points[i].curvature > curveThreshold) {
-            roughCloud->points.push_back(coreCloud->points[i]);
-        }
-    }
-    if (roughCloud->points.size() < 100) roughCloud = coreCloud;
-
-    pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
-    pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
-
-    pcl::SACSegmentation<pcl::PointXYZ> seg;
-    seg.setOptimizeCoefficients(true);
-    seg.setModelType(pcl::SACMODEL_PLANE);
-    seg.setMethodType(pcl::SAC_RANSAC);
-    seg.setDistanceThreshold(3.0);
-    seg.setMaxIterations(1000);
-    seg.setInputCloud(roughCloud);
-    seg.segment(*inliers, *coefficients);
-
-    if (inliers->indices.empty()) {
-        qWarning() << "Occlusal Plane calculation failed.";
-        return inputCloud;
-    }
-
-    // ==========================================================
-    // PHASE 4: Level the FULL Original Cloud
-    // ==========================================================
-    Eigen::Vector3f plane_normal(coefficients->values[0],
-                                 coefficients->values[1],
-                                 coefficients->values[2]);
-    plane_normal.normalize();
-
-    Eigen::Vector3f z_axis(0.0f, 0.0f, 1.0f);
-    float cos_theta = plane_normal.dot(z_axis);
-    Eigen::Vector3f rotation_axis = plane_normal.cross(z_axis).normalized();
-    float angle = std::acos(cos_theta);
-
-    Eigen::Matrix4f transform_to_canonical = Eigen::Matrix4f::Identity();
-    if (std::abs(cos_theta) < 0.999f) {
-        Eigen::Matrix3f rotation;
-        rotation = Eigen::AngleAxisf(angle, rotation_axis);
-        transform_to_canonical.block<3, 3>(0, 0) = rotation;
-    }
-
-    Eigen::Vector4f plane_centroid;
-    pcl::compute3DCentroid(*roughCloud, *inliers, plane_centroid);
-    transform_to_canonical.block<3, 1>(0, 3) =
-        -1.0f *
-        (transform_to_canonical.block<3, 3>(0, 0) * plane_centroid.head<3>());
-
-    pcl::PointCloud<pcl::PointXYZ>::Ptr leveledCloud(
-        new pcl::PointCloud<pcl::PointXYZ>());
-    // Applying the perfect RANSAC compass matrix to the ORIGINAl RAW cloud
-    // (molars are safe!)
-    pcl::transformPointCloud(*inputCloud, *leveledCloud,
-                             transform_to_canonical);
-
-    // ==========================================================
-    // PHASE 5: Center of Mass Gravity Polarity (Density-Immunized)
-    // ==========================================================
-
-    // High-resolution teeth surfaces create immense point density, artificially
-    // dragging the centroid towards Z=0 and blinding the polarity check to the
-    // massive palate roof. We apply spatial normalization (Voxel Grid) to
-    // ensure sheer anatomical volume dictates gravity.
-    pcl::PointCloud<pcl::PointXYZ>::Ptr balancedCloud(
-        new pcl::PointCloud<pcl::PointXYZ>());
-    pcl::VoxelGrid<pcl::PointXYZ> densityBalancer;
-    densityBalancer.setLeafSize(5.0f, 5.0f, 5.0f);
-    densityBalancer.setInputCloud(leveledCloud);
-    densityBalancer.filter(*balancedCloud);
-
-    Eigen::Vector4f rigid_centroid;
-    pcl::compute3DCentroid(*balancedCloud, rigid_centroid);
-
-    // Because the roots/palate vault dictate the true volumetric center of
-    // mass, if rigid_centroid > 0, the jawbone is pointing UP (Maxillary
-    // Anatomy).
-    if (rigid_centroid.z() > 0) {
-        Eigen::Matrix4f flip = Eigen::Matrix4f::Identity();
-        flip(1, 1) =
-            -1.0f;  // Flipper preserving Right-Handedness mathematically
-        flip(2, 2) = -1.0f;
-        transform_to_canonical = flip * transform_to_canonical;
-        pcl::transformPointCloud(*inputCloud, *leveledCloud,
-                                 transform_to_canonical);
-    }
-
-    // ==========================================================
-    // PHASE 6: Pristine Anatomical Crown Extractor
-    // ==========================================================
-    pcl::PassThrough<pcl::PointXYZ> pass;
-    pass.setInputCloud(leveledCloud);
-    pass.setFilterFieldName("z");
-    // CBCTs need a deeper bite (12mm) to clear the jawbone edge. STLs only need
-    // crowns (8mm).
-    float safeCrownHeight = extractionThickness > 0.1f
-                                ? extractionThickness
-                                : (isFullJaw ? 12.0f : 8.0f);
-    // FIXED: The Occlusal plane was already leveled to exactly Z = 0.
-    // The roots/gums project downwards into negative Z.
-    // We statically extract relative to Z=0 to prevent jaw hinges (condyles)
-    // from hijacking the crop box. A +5.0f margin is allowed to include biting
-    // cusps that protrude slightly above the planar fit.
-    pass.setFilterLimits(-safeCrownHeight, 5.0f);
-    pcl::PointCloud<pcl::PointXYZ>::Ptr leveledCrowns(
-        new pcl::PointCloud<pcl::PointXYZ>());
-    pass.filter(*leveledCrowns);
-    pcl::PointCloud<pcl::PointXYZ>::Ptr finalWorldCloud(
-        new pcl::PointCloud<pcl::PointXYZ>());
-    pcl::transformPointCloud(*leveledCrowns, *finalWorldCloud,
-                             transform_to_canonical.inverse());
-    return finalWorldCloud;
-}
 
 // ==========================================================
 // UTILITY: Cascaded (Two-Stage Multi-Resolution) High-Fidelity ICP
@@ -770,10 +587,10 @@ QString RegistrationModel::buildDiagnosticPath(const QString& fileName) const {
 
 ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     vtkSmartPointer<vtkPolyData> sourceStl,
-    vtkSmartPointer<vtkPolyData> targetEnamel,
-    vtkSmartPointer<vtkPolyData> targetEntireJaw) {
+    vtkSmartPointer<vtkPolyData> targetTeeth,
+    vtkSmartPointer<vtkPolyData> targetEntireJaw, bool teethFromLabels,
+    const ImageRegistration::RegistrationSettings& settings) {
     ImageRegistration::RegistrationResult result;
-
     result.transformMatrix->Identity();
 
     auto diagnosticPath = [this](const QString& fileName) {
@@ -781,12 +598,11 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     };
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr pclSource = convertVtkToPcl(sourceStl);
-    pcl::PointCloud<pcl::PointXYZ>::Ptr pclEnamel =
-        convertVtkToPcl(targetEnamel);
+    pcl::PointCloud<pcl::PointXYZ>::Ptr pclTeeth = convertVtkToPcl(targetTeeth);
     pcl::PointCloud<pcl::PointXYZ>::Ptr pclEntireJaw =
         convertVtkToPcl(targetEntireJaw);
 
-    saveDiagnosticPointCloud(diagnosticPath("initial_enamel.ply"), *pclEnamel);
+    saveDiagnosticPointCloud(diagnosticPath("initial_teeth.ply"), *pclTeeth);
     saveDiagnosticPointCloud(diagnosticPath("initial_entire_jaw.ply"),
                              *pclEntireJaw);
     saveDiagnosticPointCloud(diagnosticPath("initial_source.ply"), *pclSource);
@@ -795,12 +611,10 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
         result.message = "Source STL point cloud is empty.";
         return result;
     }
-
-    if (pclEnamel->points.empty()) {
-        result.message = "Target enamel point cloud is empty.";
+    if (pclTeeth->points.empty()) {
+        result.message = "Target teeth point cloud is empty.";
         return result;
     }
-
     if (pclEntireJaw->points.empty()) {
         result.message = "Target full jaw point cloud is empty.";
         return result;
@@ -809,110 +623,85 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     QElapsedTimer stepTimer;
     stepTimer.start();
 
-    qDebug() << "Morphological closing " << stepTimer.restart();
-    float closingRadius = 3.0f;
-    float morphRes = 0.5f;
+    // ---------- Stage 1: the coarse target ----------
+    pcl::PointCloud<pcl::PointXYZ>::Ptr coarseTarget;
+    if (teethFromLabels) {
+        // Already full-jaw contour points restricted to the crown surface by a
+        // voxel lookup. Dense, real geometry - nothing to fill and nothing to
+        // transfer.
+        coarseTarget = pclTeeth;
+        qDebug() << "Stage 1 (labels): crown surface points ="
+                 << static_cast<int>(coarseTarget->points.size());
+    } else {
+        // Fallback: the thresholded surface is sparse and full of holes, so it
+        // still needs closing, and it is only a LOCATOR - the proximity mask
+        // transfers its position onto the dense full-jaw geometry.
+        qDebug() << "Stage 1 (fallback): morphological closing"
+                 << stepTimer.restart();
+        auto morphed = applyMorphologicalClosing(pclTeeth, 3.0f, 0.5f);
+        saveDiagnosticPointCloud(diagnosticPath("morph_enamel.ply"), *morphed);
+        coarseTarget = extractByProximityMask(morphed, pclEntireJaw, 2.0f);
+    }
+    saveDiagnosticPointCloud(diagnosticPath("coarse_target.ply"), *coarseTarget);
 
-    auto morphTargetEnamel =
-        applyMorphologicalClosing(pclEnamel, closingRadius, morphRes);
-    saveDiagnosticPointCloud(diagnosticPath("morph_enamel.ply"),
-                             *morphTargetEnamel);
-    // auto morphTargetEntireJaw =
-    //     applyMorphologicalClosing(pclEntireJaw, 3.0f, 0.5f);
-
-    // pcl::io::savePLYFileASCII(
-    //     "C:/Users/igrs/Desktop/Aswin/ImageReg_output/morph_entire_jaw.ply",
-    //     *morphTargetEntireJaw);
-
-    qDebug() << "stl cropping" << stepTimer.restart();
-    vtkSmartPointer<vtkPolyData> croppedSourceMesh =
-        cropStlInVtk(sourceStl, 8.0f);
-    // cropStlInVtk(sourceStl, 10.0f);
-    // cropStlInVtk(sourceStl, 14.0f);
-    pcl::PointCloud<pcl::PointXYZ>::Ptr newCroppedPcl =
+    // ---------- Stage 3: source crop ----------
+    qDebug() << "Stage 3: STL crop" << stepTimer.restart();
+    vtkSmartPointer<vtkPolyData> croppedSourceMesh = cropStlInVtk(
+        sourceStl, static_cast<float>(settings.stlCropDescentMm));
+    pcl::PointCloud<pcl::PointXYZ>::Ptr croppedSource =
         convertVtkToPcl(croppedSourceMesh);
     saveDiagnosticPointCloud(diagnosticPath("new_cropped_source.ply"),
-                             *newCroppedPcl);
+                             *croppedSource);
 
-    qDebug() << "Executing Diagnostic KD-Tree Jaw Extraction..."
-             << stepTimer.restart();
+    if (croppedSource->points.empty()) {
+        result.message = "STL crop produced no points.";
+        return result;
+    }
 
-    qDebug() << "target extract teeth region" << stepTimer.restart();
-    auto croppedTarget = extractTeethRegion(morphTargetEnamel, true, 8.0f);
+    // ---------- Stage 4: coarse alignment ----------
+    const float voxelLeafSize = 0.8f;
+    const float normalRadius = 2.0f;
+    const float featureRadius = 4.5f;
 
-    pcl::PointCloud<pcl::PointXYZ>::Ptr kdtreeJawOutput =
-        extractByProximityMask(croppedTarget, pclEntireJaw, 2.0f);
-    saveDiagnosticPointCloud(diagnosticPath("diagnostic_kdtree_jaw.ply"),
-                             *kdtreeJawOutput);
-    // auto croppedTarget = extractTeethRegion(morphTargetEnamel, true, 4.0f);
-    // pcl::io::savePLYFileASCII(
-    //     "C:/Users/igrs/Desktop/Aswin/ImageReg_output/cropped_source.ply",
-    //     *croppedSource);
-    saveDiagnosticPointCloud(diagnosticPath("cropped_target.ply"),
-                             *croppedTarget);
-
-    // A. preprocessing stage
-    float voxelLeafSize = 0.8f;
-    float normalRadius = 2.0f;
-    float featureRadius = 4.5f;
-
-    qDebug() << "downsamling" << stepTimer.restart();
-    auto sourceDown = downsampleCloud(newCroppedPcl, voxelLeafSize);
-    auto targetDown = downsampleCloud(kdtreeJawOutput, voxelLeafSize);
-
+    qDebug() << "Stage 4: downsampling" << stepTimer.restart();
+    auto sourceDown = downsampleCloud(croppedSource, voxelLeafSize);
+    auto targetDown = downsampleCloud(coarseTarget, voxelLeafSize);
     saveDiagnosticPointCloud(diagnosticPath("down_source.ply"), *sourceDown);
     saveDiagnosticPointCloud(diagnosticPath("down_target.ply"), *targetDown);
 
-    /*
-    auto sourceNormals = estimateNormals(sourceDown, normalRadius);
-    auto targetNormals = estimateNormals(targetDown, normalRadius);
-    // C. fpfh feature extraction
-
-    qDebug() << "Extracting FPFH ..." << stepTimer.restart();
-    auto sourceFPFH = computeFPFH(sourceNormals, featureRadius);
-    auto targetFPFH = computeFPFH(targetNormals, featureRadius);
-
-    qDebug() << "Executing RANSAC on Purified Point Cloud..."
-             << stepTimer.restart();
-    float maxCorrespDist = 15.0f;
-    // pcl::io::savePLYFileASCII(
-    // "C:/Users/igrs/Desktop/Aswin/ImageRegistration/ransac_actual_target.ply",
-    //     *filteredTargetNormals);
-    vtkSmartPointer<vtkMatrix4x4> ransacTransform = performRANSAC(sourceNormals,
-*/
-    qDebug() << "Executing TEASER++ on Purified Point Cloud..."
-             << stepTimer.restart();
-
+    qDebug() << "Stage 4: TEASER++" << stepTimer.restart();
     vtkSmartPointer<vtkMatrix4x4> ransacTransform =
         performTEASER(sourceDown, targetDown, normalRadius, featureRadius, 5.0);
 
-    // immediately calculate their precision normals for the ICP engine.
-    // auto icpSource = extractTeethRegion(pclSource, false, 3.0f);
-    vtkSmartPointer<vtkPolyData> restrictSourceMesh =
-        cropStlInVtk(sourceStl, 3.0f);
-    auto icpSource = convertVtkToPcl(restrictSourceMesh);
-    auto icpTarget = extractTeethRegion(pclEnamel, true, 3.0f);
+    // ---------- Stage 5: mutual-support re-crop ----------
+    qDebug() << "Stage 5: mutual support" << stepTimer.restart();
+    pcl::PointCloud<pcl::PointXYZ>::Ptr mutualSource;
+    pcl::PointCloud<pcl::PointXYZ>::Ptr mutualTarget;
+    mutualSupportFilter(croppedSource, coarseTarget, ransacTransform,
+                        static_cast<float>(settings.mutualSupportRadiusMm),
+                        mutualSource, mutualTarget);
+    saveDiagnosticPointCloud(diagnosticPath("mutual_source.ply"), *mutualSource);
+    saveDiagnosticPointCloud(diagnosticPath("mutual_target.ply"), *mutualTarget);
 
-    qDebug() << "Generating high-fidelity point to plane normal map..."
-             << stepTimer.restart();
-    float highFidelityNormalRadius = 1.5f;
+    // ---------- Stage 6: cascaded ICP ----------
+    // Both stages now read the SAME mutually-supported region: the magnet gets
+    // it decimated, the lock gets it at full resolution. The old code fed the
+    // narrow 3 mm crop to the coarse magnet and the wide 8 mm crop to the fine
+    // lock, which was backwards.
+    qDebug() << "Stage 6: normals" << stepTimer.restart();
+    const float highFidelityNormalRadius = 1.5f;
     auto fineSourceNormals =
-        estimateNormals(newCroppedPcl, highFidelityNormalRadius);
+        estimateNormals(mutualSource, highFidelityNormalRadius);
     auto fineTargetNormals =
-        estimateNormals(croppedTarget, highFidelityNormalRadius);
+        estimateNormals(mutualTarget, highFidelityNormalRadius);
 
-    // 2. Generate the DECIMATED Macro-Map (Used for High-Speed Magnet
-    // alignment)
-    qDebug() << "Generating decimated normals for high-speed macro alignment..."
-             << stepTimer.restart();
-    float coarseLeafSize = 1.0f;  // Eliminates massive calculation overhead
-    auto coarseSource = downsampleCloud(icpSource, coarseLeafSize);
-    auto coarseTarget = downsampleCloud(icpTarget, coarseLeafSize);
+    const float coarseLeafSize = 1.0f;
     auto coarseSourceNormals =
-        estimateNormals(coarseSource, 2.0f);  // Moderate normal search
-    auto coarseTargetNormals = estimateNormals(coarseTarget, 2.0f);
-    qDebug() << "Initiating Multi-Resolution Cascaded ICP..."
-             << stepTimer.restart();
+        estimateNormals(downsampleCloud(mutualSource, coarseLeafSize), 2.0f);
+    auto coarseTargetNormals =
+        estimateNormals(downsampleCloud(mutualTarget, coarseLeafSize), 2.0f);
+
+    qDebug() << "Stage 6: cascaded ICP" << stepTimer.restart();
     vtkSmartPointer<vtkMatrix4x4> absoluteLockedTransform =
         performICPWithNormals(coarseSourceNormals, coarseTargetNormals,
                               fineSourceNormals, fineTargetNormals,
@@ -923,6 +712,90 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     result.message = "Registration completed.";
 
     return result;
+}
+
+void RegistrationModel::mutualSupportFilter(
+    pcl::PointCloud<pcl::PointXYZ>::Ptr sourceCloud,
+    pcl::PointCloud<pcl::PointXYZ>::Ptr targetCloud,
+    vtkMatrix4x4* coarseTransform, float radius,
+    pcl::PointCloud<pcl::PointXYZ>::Ptr& sourceOut,
+    pcl::PointCloud<pcl::PointXYZ>::Ptr& targetOut) {
+    sourceOut.reset(new pcl::PointCloud<pcl::PointXYZ>());
+    targetOut.reset(new pcl::PointCloud<pcl::PointXYZ>());
+
+    if (!sourceCloud || !targetCloud || sourceCloud->empty() ||
+        targetCloud->empty() || coarseTransform == nullptr) {
+        sourceOut = sourceCloud;
+        targetOut = targetCloud;
+        return;
+    }
+
+    Eigen::Matrix4f coarse = Eigen::Matrix4f::Identity();
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            coarse(i, j) = static_cast<float>(coarseTransform->GetElement(i, j));
+        }
+    }
+
+    // Search in the shared frame, but keep the SOURCE points untransformed:
+    // performICPWithNormals applies the coarse pose itself.
+    pcl::PointCloud<pcl::PointXYZ>::Ptr aligned(
+        new pcl::PointCloud<pcl::PointXYZ>());
+    pcl::transformPointCloud(*sourceCloud, *aligned, coarse);
+
+    pcl::search::KdTree<pcl::PointXYZ> tree;
+    tree.setInputCloud(targetCloud);
+
+    std::vector<int> keepSource;
+    std::unordered_set<int> targetHits;
+    std::vector<int> idx;
+    std::vector<float> sqDist;
+
+    keepSource.reserve(aligned->points.size());
+    for (size_t i = 0; i < aligned->points.size(); ++i) {
+        idx.clear();
+        sqDist.clear();
+        if (tree.radiusSearch(aligned->points[i], radius, idx, sqDist) > 0) {
+            keepSource.push_back(static_cast<int>(i));
+            for (const int t : idx) {
+                targetHits.insert(t);
+            }
+        }
+    }
+
+    // A bad coarse pose would leave a handful of points and starve ICP. Better
+    // to run ICP on the untrimmed clouds than on noise.
+    const size_t minSource =
+        std::max<size_t>(500, sourceCloud->points.size() / 5);
+    if (keepSource.size() < minSource || targetHits.size() < 500) {
+        qWarning() << "Stage 5 kept too little (" << static_cast<int>(keepSource.size())
+        << "source," << static_cast<int>(targetHits.size())
+        << "target ) - skipping the mutual-support re-crop.";
+        sourceOut = sourceCloud;
+        targetOut = targetCloud;
+        return;
+    }
+
+    sourceOut->points.reserve(keepSource.size());
+    for (const int i : keepSource) {
+        sourceOut->points.push_back(sourceCloud->points[i]);
+    }
+    sourceOut->width = static_cast<uint32_t>(sourceOut->points.size());
+    sourceOut->height = 1;
+
+    std::vector<int> targetIdx(targetHits.begin(), targetHits.end());
+    std::sort(targetIdx.begin(), targetIdx.end());
+    targetOut->points.reserve(targetIdx.size());
+    for (const int i : targetIdx) {
+        targetOut->points.push_back(targetCloud->points[i]);
+    }
+    targetOut->width = static_cast<uint32_t>(targetOut->points.size());
+    targetOut->height = 1;
+
+    qDebug() << "Stage 5: source" << static_cast<int>(sourceCloud->points.size())
+             << "->" << static_cast<int>(sourceOut->points.size()) << ", target"
+             << static_cast<int>(targetCloud->points.size()) << "->"
+             << static_cast<int>(targetOut->points.size());
 }
 
 vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlInVtk(
@@ -1146,35 +1019,240 @@ vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlInVtk(
     }
 
     // ==========================================================
-    // 5. Extreme Precision Peak Slicing (The Floating Sheet)
+    // 5. Per-column occlusal cut (Stage 3)
     // ==========================================================
-    alignedMesh->GetBounds(bounds);
-    double const finalMaxZ = bounds[5];
-    vtkSmartPointer<vtkPlane> clipPlane = vtkSmartPointer<vtkPlane>::New();
-    // Suspend the mathematical sheet downward from the fully-leveled,
-    // synchronized cusp height
-    clipPlane->SetOrigin(0.0, 0.0, finalMaxZ - extractionThickness);
-    clipPlane->SetNormal(0.0, 0.0, 1.0);
-    vtkSmartPointer<vtkClipPolyData> clipper =
-        vtkSmartPointer<vtkClipPolyData>::New();
-    clipper->SetInputData(alignedMesh);
-    clipper->SetClipFunction(clipPlane);
-    clipper->Update();
+    // A single plane at finalMaxZ - thickness cannot follow the occlusal curve:
+    // the curve spreads ~9 mm across arch sectors, so one plane starves the low
+    // sectors while over-cutting the high ones. And its datum, bounds[5], is a
+    // single vertex - measured 2.26 mm above the 95th percentile of per-cell
+    // maxima on the reference STL.
+    vtkSmartPointer<vtkPolyData> crowns =
+        selectByMonotoneDescent(alignedMesh, extractionThickness, 2.0f);
+
+    if (crowns == nullptr || crowns->GetNumberOfPoints() == 0) {
+        qWarning() << "Per-column crop produced nothing; returning the levelled "
+                      "mesh uncropped.";
+        crowns = alignedMesh;
+    }
+
     // ==========================================================
-    // 6. Restore Absolute World Coordinates (Seamless Integration)
+    // 6. Restore absolute world coordinates
     // ==========================================================
     vtkSmartPointer<vtkTransform> invTransform =
         vtkSmartPointer<vtkTransform>::New();
-    // The mathematical matrix natively unwraps BOTH the baseline Gauss
-    // alignment AND the PCA tilt concurrently
     invTransform->SetMatrix(transform->GetMatrix());
     invTransform->Inverse();
     vtkSmartPointer<vtkTransformPolyDataFilter> restoreFilter =
         vtkSmartPointer<vtkTransformPolyDataFilter>::New();
-    restoreFilter->SetInputData(clipper->GetOutput());
+    restoreFilter->SetInputData(crowns);
     restoreFilter->SetTransform(invTransform);
     restoreFilter->Update();
     return restoreFilter->GetOutput();
+}
+
+vtkSmartPointer<vtkPolyData> RegistrationModel::selectByMonotoneDescent(
+    vtkPolyData* leveledMesh, float descentBudget, float cellSize) {
+    vtkSmartPointer<vtkPolyData> out = vtkSmartPointer<vtkPolyData>::New();
+    if (leveledMesh == nullptr || leveledMesh->GetNumberOfPoints() == 0) {
+        return out;
+    }
+
+    const vtkIdType numPts = leveledMesh->GetNumberOfPoints();
+    double bounds[6];
+    leveledMesh->GetBounds(bounds);
+
+    const int nu = static_cast<int>((bounds[1] - bounds[0]) / cellSize) + 1;
+    const int nv = static_cast<int>((bounds[3] - bounds[2]) / cellSize) + 1;
+    if (nu < 3 || nv < 3) {
+        return out;
+    }
+    const size_t numCells = static_cast<size_t>(nu) * static_cast<size_t>(nv);
+    const float kNoFloor = std::numeric_limits<float>::max();
+
+    std::vector<float> top(numCells, -std::numeric_limits<float>::max());
+    std::vector<int> count(numCells, 0);
+    std::vector<int> cellOf(static_cast<size_t>(numPts), -1);
+
+    for (vtkIdType id = 0; id < numPts; ++id) {
+        double p[3];
+        leveledMesh->GetPoint(id, p);
+        int u = static_cast<int>((p[0] - bounds[0]) / cellSize);
+        int v = static_cast<int>((p[1] - bounds[2]) / cellSize);
+        u = std::min(std::max(u, 0), nu - 1);
+        v = std::min(std::max(v, 0), nv - 1);
+        const size_t c = static_cast<size_t>(v) * nu + static_cast<size_t>(u);
+        cellOf[static_cast<size_t>(id)] = static_cast<int>(c);
+        ++count[c];
+        if (static_cast<float>(p[2]) > top[c]) {
+            top[c] = static_cast<float>(p[2]);
+        }
+    }
+
+    // 3x3 median: drops the single-vertex spikes that made a raw max useless as
+    // a datum, without smoothing away real cusps.
+    std::vector<float> height = top;
+    std::vector<float> window;
+    for (int v = 0; v < nv; ++v) {
+        for (int u = 0; u < nu; ++u) {
+            const size_t c = static_cast<size_t>(v) * nu + static_cast<size_t>(u);
+            if (count[c] == 0) {
+                continue;
+            }
+            window.clear();
+            for (int dv = -1; dv <= 1; ++dv) {
+                for (int du = -1; du <= 1; ++du) {
+                    const int uu = u + du;
+                    const int vv = v + dv;
+                    if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
+                        continue;
+                    }
+                    const size_t c2 =
+                        static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
+                    if (count[c2] == 0) {
+                        continue;
+                    }
+                    window.push_back(top[c2]);
+                }
+            }
+            const size_t mid = window.size() / 2;
+            std::nth_element(window.begin(), window.begin() + mid, window.end());
+            height[c] = window[mid];
+        }
+    }
+
+    // One seed per tooth: the strict max of a ~8 mm neighbourhood, which is
+    // narrower than a crown, so every cusp seeds its own descent and no sector
+    // depends on another sector's height.
+    const int seedWin = std::max(1, static_cast<int>(std::lround(4.0 / cellSize)));
+    std::vector<size_t> seeds;
+    for (int v = 0; v < nv; ++v) {
+        for (int u = 0; u < nu; ++u) {
+            const size_t c = static_cast<size_t>(v) * nu + static_cast<size_t>(u);
+            if (count[c] == 0) {
+                continue;
+            }
+            bool isMax = true;
+            for (int dv = -seedWin; dv <= seedWin && isMax; ++dv) {
+                for (int du = -seedWin; du <= seedWin && isMax; ++du) {
+                    if (du == 0 && dv == 0) {
+                        continue;
+                    }
+                    const int uu = u + du;
+                    const int vv = v + dv;
+                    if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
+                        continue;
+                    }
+                    const size_t c2 =
+                        static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
+                    if (count[c2] == 0) {
+                        continue;
+                    }
+                    if (height[c2] > height[c]) {
+                        isMax = false;
+                    }
+                }
+            }
+            if (isMax) {
+                seeds.push_back(c);
+            }
+        }
+    }
+
+    std::sort(seeds.begin(), seeds.end(),
+              [&height](size_t a, size_t b) { return height[a] > height[b]; });
+
+    // Monotone descent. A cell is reachable only by going DOWNHILL from a seed,
+    // and only until the budget is spent. That is what keeps the palate out: to
+    // arrive there you must descend past the gingival margin and then climb the
+    // palatal slope, and climbing is not allowed.
+    std::vector<float> floorZ(numCells, kNoFloor);
+    std::vector<int> visitMark(numCells, -1);
+    int seedId = 0;
+
+    for (const size_t seed : seeds) {
+        const float budgetFloor = height[seed] - descentBudget;
+        std::priority_queue<std::pair<float, size_t>> frontier;
+        frontier.push({height[seed], seed});
+        visitMark[seed] = seedId;
+
+        while (!frontier.empty()) {
+            const size_t c = frontier.top().second;
+            frontier.pop();
+            if (floorZ[c] > budgetFloor) {
+                floorZ[c] = budgetFloor;
+            }
+
+            const int u = static_cast<int>(c % static_cast<size_t>(nu));
+            const int v = static_cast<int>(c / static_cast<size_t>(nu));
+            const int du[4] = {1, -1, 0, 0};
+            const int dv[4] = {0, 0, 1, -1};
+            for (int d = 0; d < 4; ++d) {
+                const int uu = u + du[d];
+                const int vv = v + dv[d];
+                if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
+                    continue;
+                }
+                const size_t c2 =
+                    static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
+                if (count[c2] == 0 || visitMark[c2] == seedId) {
+                    continue;
+                }
+                if (height[c2] > height[c]) {
+                    continue;   // uphill: not reachable
+                }
+                if (height[c2] < budgetFloor) {
+                    continue;   // budget spent
+                }
+                visitMark[c2] = seedId;
+                frontier.push({height[c2], c2});
+            }
+        }
+        ++seedId;
+    }
+
+    std::vector<vtkIdType> remap(static_cast<size_t>(numPts), -1);
+    vtkNew<vtkPoints> pts;
+    for (vtkIdType id = 0; id < numPts; ++id) {
+        const int c = cellOf[static_cast<size_t>(id)];
+        if (c < 0 || floorZ[static_cast<size_t>(c)] == kNoFloor) {
+            continue;
+        }
+        double p[3];
+        leveledMesh->GetPoint(id, p);
+        if (static_cast<float>(p[2]) < floorZ[static_cast<size_t>(c)]) {
+            continue;
+        }
+        remap[static_cast<size_t>(id)] = pts->InsertNextPoint(p);
+    }
+    out->SetPoints(pts);
+
+    // Carry over whole triangles so the diagnostic STL writer still works.
+    leveledMesh->BuildCells();
+    vtkNew<vtkCellArray> tris;
+    vtkNew<vtkIdList> ids;
+    const vtkIdType numCellsIn = leveledMesh->GetNumberOfCells();
+    for (vtkIdType c = 0; c < numCellsIn; ++c) {
+        leveledMesh->GetCellPoints(c, ids);
+        if (ids->GetNumberOfIds() != 3) {
+            continue;
+        }
+        const vtkIdType a = remap[static_cast<size_t>(ids->GetId(0))];
+        const vtkIdType b = remap[static_cast<size_t>(ids->GetId(1))];
+        const vtkIdType d = remap[static_cast<size_t>(ids->GetId(2))];
+        if (a < 0 || b < 0 || d < 0) {
+            continue;
+        }
+        tris->InsertNextCell(3);
+        tris->InsertCellPoint(a);
+        tris->InsertCellPoint(b);
+        tris->InsertCellPoint(d);
+    }
+    out->SetPolys(tris);
+
+    qDebug() << "Stage 3: seeds =" << static_cast<int>(seeds.size()) << ", kept"
+             << static_cast<int>(pts->GetNumberOfPoints()) << "/"
+             << static_cast<int>(numPts) << "points";
+    return out;
 }
 
 void RegistrationModel::saveDiagnosticCrop(

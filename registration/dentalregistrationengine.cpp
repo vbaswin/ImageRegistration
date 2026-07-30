@@ -4,6 +4,7 @@
 
 #include "VtkImageSurfaceExtractor.h"
 #include "registrationmodel.h"
+#include "toothlabelvolume.h"
 
 namespace ImageRegistration {
 namespace {
@@ -38,29 +39,45 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(
         return result;
     }
 
-    vtkSmartPointer<vtkPolyData> targetEnamel;
-
-    if (settings.imageAlreadyThresholded) {
-        targetEnamel = VtkImageSurfaceExtractor::extractRawSurface(
-            input.targetImage, settings.enamelIsoValue);
-    } else {
-        targetEnamel = VtkImageSurfaceExtractor::extractThresholdedSurface(
-            input.targetImage, settings.thresholdMin, settings.thresholdMax,
-            settings.enamelIsoValue);
-    }
-
+    // Stage 1: contour the loaded (masked) volume. Justified by the measurement
+    // that the CNN's mask edge follows the partial-volume transition, so this
+    // lands on real grey-value gradients - blocky binary-label geometry would
+    // quantise the normals and hurt point-to-plane ICP.
     vtkSmartPointer<vtkPolyData> targetEntireJaw =
         VtkImageSurfaceExtractor::extractRawSurface(input.targetImage,
                                                     settings.fullJawIsoValue);
 
-    if (isEmpty(targetEnamel)) {
-        result.message = "Could not extract enamel surface from target image.";
+    if (isEmpty(targetEntireJaw)) {
+        result.message = "Could not extract full jaw surface from target image.";
         return result;
     }
 
-    if (isEmpty(targetEntireJaw)) {
-        result.message =
-            "Could not extract full jaw surface from target image.";
+    vtkSmartPointer<vtkPolyData> targetTeeth;
+    bool teethFromLabels = false;
+
+    if (input.toothLabels) {
+        // Keep the contour points sitting on the teeth label's dilated boundary
+        // shell and beyond the alveolar crest. These are already points of the
+        // dense full-jaw surface, so there is no locator-then-transfer step.
+        targetTeeth = input.toothLabels->extractCrownSurface(targetEntireJaw);
+        teethFromLabels = true;
+
+        if (isEmpty(targetTeeth)) {
+            result.message =
+                "Tooth labels loaded but produced an empty crown surface.";
+            return result;
+        }
+    } else if (settings.imageAlreadyThresholded) {
+        targetTeeth = VtkImageSurfaceExtractor::extractRawSurface(
+            input.targetImage, settings.enamelIsoValue);
+    } else {
+        targetTeeth = VtkImageSurfaceExtractor::extractThresholdedSurface(
+            input.targetImage, settings.thresholdMin, settings.thresholdMax,
+            settings.enamelIsoValue);
+    }
+
+    if (isEmpty(targetTeeth)) {
+        result.message = "Could not extract a teeth surface from target image.";
         return result;
     }
 
@@ -68,8 +85,9 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(
         settings.enableDiagnostics,
         QString::fromStdString(settings.diagnosticsDirectory));
 
-    return m_registrationModel->computeTransform(input.sourceStl, targetEnamel,
-                                                 targetEntireJaw);
+    return m_registrationModel->computeTransform(input.sourceStl, targetTeeth,
+                                                 targetEntireJaw,
+                                                 teethFromLabels, settings);
 }
 
 }  // namespace ImageRegistration

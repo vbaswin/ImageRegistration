@@ -111,15 +111,52 @@ public:
     pcl::PointCloud<pcl::FPFHSignature33>::Ptr computeFPFH(
         pcl::PointCloud<pcl::PointNormal>::Ptr cloudWithNormals, float featureRadius);
 
+    // Normals for the TEASER feature stage.
+    //
+    // The orientation rule is the whole point of this function.
+    // teaser::FPFHEstimation leaves pcl::NormalEstimation at its default
+    // viewpoint, which is the ORIGIN OF WHATEVER FRAME THE CLOUD ARRIVED IN,
+    // and every normal is flipped to face it. The STL arrives in the scanner
+    // frame, whose origin sits 11.6 mm from the crown band's centroid and
+    // inside its bounding box, so it gets an inward radial flip; the CBCT
+    // arrives in the DICOM frame, whose origin is 74.4 mm away and outside the
+    // box on every axis, so it gets a near-uniform flip toward one corner.
+    // Two unrelated rules. FPFH is not invariant to the sign of a normal - the
+    // Darboux angles alpha and theta both flip with it - so wherever the two
+    // rules disagree, and that is roughly half the surface, the descriptors for
+    // a matching pair of patches are systematically different rather than
+    // merely noisy, and the nearest neighbour in feature space is arbitrary.
+    //
+    // Here both clouds are oriented by the same anatomical rule instead:
+    // n . occlusalUp >= 0. That is not the true outward normal - it inverts the
+    // sub-equatorial part of every crown - but FPFH does not need outward, it
+    // needs the SAME field on both sides, and this rule is a function of the
+    // geometry alone, so it lands in the same anatomical place on both.
+    //
+    // Deliberately NOT estimateNormals(): that one calls
+    // removeNaNFromPointCloud, which DELETES points. The feature cloud handed
+    // to teaser::Matcher has to be indexed identically to the point cloud
+    // handed to it, and a silent de-alignment there matches the wrong points.
+    pcl::PointCloud<pcl::PointNormal>::Ptr orientedNormalsForFPFH(
+        pcl::PointCloud<pcl::PointXYZ>::Ptr inputCloud, float searchRadius,
+        const Eigen::Vector3f& occlusalUp);
+
     // Precision KD-Tree Spatial Extraction
     pcl::PointCloud<pcl::PointXYZ>::Ptr extractByProximityMask(
         pcl::PointCloud<pcl::PointXYZ>::Ptr maskCloud,
         pcl::PointCloud<pcl::PointXYZ>::Ptr targetSolidCloud,
         float searchRadius);
+    // The two occlusal-up vectors are an INPUT to the feature stage now, not
+    // only the sanity check on the answer they used to be - see
+    // orientedNormalsForFPFH. Pass them in the clouds' own world frames; a zero
+    // vector on either side means "unknown", and the legacy frame-origin
+    // orientation is used instead.
     vtkSmartPointer<vtkMatrix4x4> performTEASER(
         pcl::PointCloud<pcl::PointXYZ>::Ptr sourceCloud,
         pcl::PointCloud<pcl::PointXYZ>::Ptr targetCloud,
-        double normalSearchRadius, double fpfhSearchRadius, double noiseBound);
+        double normalSearchRadius, double fpfhSearchRadius, double noiseBound,
+        const Eigen::Vector3f& sourceOcclusalUp,
+        const Eigen::Vector3f& targetOcclusalUp);
 
     vtkSmartPointer<vtkMatrix4x4> performRANSAC(
         pcl::PointCloud<pcl::PointNormal>::Ptr sourceNormals,

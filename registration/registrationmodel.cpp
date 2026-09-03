@@ -126,6 +126,78 @@ pcl::PointCloud<pcl::FPFHSignature33>::Ptr RegistrationModel::computeFPFH(
     return fpfhFeatures;
 }
 
+pcl::PointCloud<pcl::PointNormal>::Ptr
+RegistrationModel::orientedNormalsForFPFH(
+    pcl::PointCloud<pcl::PointXYZ>::Ptr inputCloud, float searchRadius,
+    const Eigen::Vector3f& occlusalUp) {
+    pcl::PointCloud<pcl::PointNormal>::Ptr out(
+        new pcl::PointCloud<pcl::PointNormal>());
+    if (!inputCloud || inputCloud->empty()) {
+        return out;
+    }
+
+    pcl::PointCloud<pcl::Normal>::Ptr raw(new pcl::PointCloud<pcl::Normal>());
+    pcl::NormalEstimationOMP<pcl::PointXYZ, pcl::Normal> normalEst;
+    pcl::search::KdTree<pcl::PointXYZ>::Ptr tree(
+        new pcl::search::KdTree<pcl::PointXYZ>());
+
+    normalEst.setSearchMethod(tree);
+    normalEst.setInputCloud(inputCloud);
+    normalEst.setRadiusSearch(searchRadius);
+    normalEst.compute(*raw);
+
+    // One output point per input point, in the same order, no exceptions. The
+    // matcher indexes the feature cloud with point indices, so this loop must
+    // never skip.
+    out->resize(inputCloud->points.size());
+    out->width = static_cast<std::uint32_t>(inputCloud->points.size());
+    out->height = 1;
+    out->is_dense = true;
+
+    int degenerate = 0;
+    for (size_t i = 0; i < inputCloud->points.size(); ++i) {
+        const pcl::PointXYZ& p = inputCloud->points[i];
+        pcl::PointNormal& q = out->points[i];
+        q.x = p.x;
+        q.y = p.y;
+        q.z = p.z;
+
+        Eigen::Vector3f n(raw->points[i].normal_x, raw->points[i].normal_y,
+                          raw->points[i].normal_z);
+
+        if (!n.allFinite() || n.norm() < 1.0e-6f) {
+            // Too few neighbours inside searchRadius to fit a plane. Substitute
+            // the occlusal axis rather than skip: the descriptor is meaningless
+            // either way, but skipping would shift every index after this one,
+            // and a wrong correspondence is just one more outlier for the max
+            // clique to throw away.
+            n = occlusalUp;
+            ++degenerate;
+        } else {
+            n.normalize();
+            if (n.dot(occlusalUp) < 0.0f) {
+                n = -n;
+            }
+        }
+
+        q.normal_x = n.x();
+        q.normal_y = n.y();
+        q.normal_z = n.z();
+        q.curvature = std::isfinite(raw->points[i].curvature)
+                          ? raw->points[i].curvature
+                          : 0.0f;
+    }
+
+    if (degenerate > 0) {
+        qDebug() << "  oriented normals:" << degenerate << "of"
+                 << static_cast<int>(inputCloud->points.size())
+                 << "points had too few neighbours within" << searchRadius
+                 << "mm";
+    }
+
+    return out;
+}
+
 vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performRANSAC(
     pcl::PointCloud<pcl::PointNormal>::Ptr sourceNormals,
     pcl::PointCloud<pcl::PointNormal>::Ptr targetNormals,
@@ -159,6 +231,31 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performRANSAC(
     return vtkTrans;
 }
 
+// convertPclToTeaserCloud silently DROPS non-finite points, which shifts every
+// index after the first one dropped. teaser::Matcher returns correspondences as
+// index pairs into the clouds it was given, and those indices are also used to
+// look up features, so the point cloud, the normal cloud and the feature cloud
+// have to share one index space. Filtering once up front and deriving all three
+// from the result is what guarantees that.
+static pcl::PointCloud<pcl::PointXYZ>::Ptr keepFinitePoints(
+    const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud) {
+    pcl::PointCloud<pcl::PointXYZ>::Ptr out(new pcl::PointCloud<pcl::PointXYZ>());
+    if (!cloud) return out;
+
+    out->points.reserve(cloud->points.size());
+    for (const auto& point : cloud->points) {
+        if (std::isfinite(point.x) && std::isfinite(point.y) &&
+            std::isfinite(point.z)) {
+            out->points.push_back(point);
+        }
+    }
+
+    out->width = static_cast<std::uint32_t>(out->points.size());
+    out->height = 1;
+    out->is_dense = true;
+    return out;
+}
+
 static teaser::PointCloud convertPclToTeaserCloud(
     const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud) {
     teaser::PointCloud teaserCloud;
@@ -181,7 +278,9 @@ static teaser::PointCloud convertPclToTeaserCloud(
 vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performTEASER(
     pcl::PointCloud<pcl::PointXYZ>::Ptr sourceCloud,
     pcl::PointCloud<pcl::PointXYZ>::Ptr targetCloud, double normalSearchRadius,
-    double fpfhSearchRadius, double noiseBound) {
+    double fpfhSearchRadius, double noiseBound,
+    const Eigen::Vector3f& sourceOcclusalUp,
+    const Eigen::Vector3f& targetOcclusalUp) {
     vtkSmartPointer<vtkMatrix4x4> vtkTrans =
         vtkSmartPointer<vtkMatrix4x4>::New();
     vtkTrans->Identity();
@@ -192,22 +291,77 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performTEASER(
         return vtkTrans;
     }
 
-    teaser::PointCloud teaserSource = convertPclToTeaserCloud(sourceCloud);
-    teaser::PointCloud teaserTarget = convertPclToTeaserCloud(targetCloud);
+    // Everything below - the teaser clouds, the normals, the features and the
+    // correspondence indices - is derived from these two, so point i, normal i
+    // and feature i are the same point in all of them.
+    pcl::PointCloud<pcl::PointXYZ>::Ptr finiteSource =
+        keepFinitePoints(sourceCloud);
+    pcl::PointCloud<pcl::PointXYZ>::Ptr finiteTarget =
+        keepFinitePoints(targetCloud);
+
+    teaser::PointCloud teaserSource = convertPclToTeaserCloud(finiteSource);
+    teaser::PointCloud teaserTarget = convertPclToTeaserCloud(finiteTarget);
 
     if (teaserSource.empty() || teaserTarget.empty()) {
         qWarning() << "TEASER converted cloud empty.";
+        return vtkTrans;
+    }
+    if (teaserSource.size() != finiteSource->points.size() ||
+        teaserTarget.size() != finiteTarget->points.size()) {
+        qWarning() << "TEASER cloud index alignment broken - aborting.";
         return vtkTrans;
     }
 
     QElapsedTimer teaserTimer;
     teaserTimer.start();
 
-    teaser::FPFHEstimation fpfh;
-    auto sourceFeatures = fpfh.computeFPFHFeatures(
-        teaserSource, normalSearchRadius, fpfhSearchRadius);
-    auto targetFeatures = fpfh.computeFPFHFeatures(
-        teaserTarget, normalSearchRadius, fpfhSearchRadius);
+    // The occlusal direction is known on both sides whenever the tooth labels
+    // loaded, and that is what lets the two clouds be oriented by one shared
+    // rule instead of by their own frame origins. Without it there is no shared
+    // anatomical reference to orient against, and guessing a global sign wrong
+    // on either cloud is worse than the status quo, so the legacy path keeps
+    // TEASER's own frame-origin orientation exactly as it was.
+    const bool orientAgainstOcclusal = sourceOcclusalUp.norm() > 0.5f &&
+                                       targetOcclusalUp.norm() > 0.5f;
+
+    teaser::FPFHCloudPtr sourceFeatures;
+    teaser::FPFHCloudPtr targetFeatures;
+
+    if (orientAgainstOcclusal) {
+        auto sourceNormals = orientedNormalsForFPFH(
+            finiteSource, static_cast<float>(normalSearchRadius),
+            sourceOcclusalUp.normalized());
+        auto targetNormals = orientedNormalsForFPFH(
+            finiteTarget, static_cast<float>(normalSearchRadius),
+            targetOcclusalUp.normalized());
+
+        sourceFeatures =
+            computeFPFH(sourceNormals, static_cast<float>(fpfhSearchRadius));
+        targetFeatures =
+            computeFPFH(targetNormals, static_cast<float>(fpfhSearchRadius));
+
+        qDebug() << "TEASER FPFH: normals oriented against the occlusal axis on "
+                    "both clouds.";
+    } else {
+        qWarning() << "TEASER FPFH: occlusal direction unknown on at least one "
+                      "cloud - falling back to frame-origin normal orientation, "
+                      "which makes the two clouds' descriptors only partly "
+                      "comparable.";
+
+        teaser::FPFHEstimation fpfh;
+        sourceFeatures = fpfh.computeFPFHFeatures(
+            teaserSource, normalSearchRadius, fpfhSearchRadius);
+        targetFeatures = fpfh.computeFPFHFeatures(
+            teaserTarget, normalSearchRadius, fpfhSearchRadius);
+    }
+
+    if (!sourceFeatures || !targetFeatures ||
+        sourceFeatures->points.size() != teaserSource.size() ||
+        targetFeatures->points.size() != teaserTarget.size()) {
+        qWarning() << "TEASER feature count does not match the cloud - aborting "
+                      "rather than matching on misaligned indices.";
+        return vtkTrans;
+    }
 
     qDebug() << "TEASER FPFH time:" << teaserTimer.restart() << "ms";
 
@@ -215,10 +369,10 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performTEASER(
     std::vector<std::pair<int, int>> correspondences =
         matcher.calculateCorrespondences(
             teaserSource, teaserTarget, *sourceFeatures, *targetFeatures,
-            true,   // use absolute millimeter scale
-            true,   // cross-check matches
-            true,  // tuple test off for first A/B test
-            0.95f);
+            true,    // use absolute millimeter scale
+            true,    // cross-check matches
+            true,    // tuple test ON - the gate in matcher.cc is
+            0.95f);  // (use_tuple_test && tuple_scale != 0), and both hold here
 
     qDebug() << "TEASER correspondences:"
              << static_cast<int>(correspondences.size());
@@ -237,6 +391,20 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performTEASER(
     params.rotation_gnc_factor = 1.4;
     params.rotation_max_iterations = 100;
     params.rotation_cost_threshold = 0.005;
+
+    // The default is CHAIN, which builds exactly max_clique.size() TIMs by
+    // walking the clique cyclically in index order; COMPLETE builds all pairs,
+    // so a clique of 100 gives the rotation solver 4,950 measurements instead
+    // of 100. The chain is the worse 100 of those, too: the clique is sorted by
+    // correspondence index, correspondence index follows pcl::VoxelGrid output
+    // order, and that order is spatially sorted - index-adjacent points on
+    // these clouds are 0.85 mm apart at the median against 26 mm for random
+    // pairs. A sub-millimetre TIM cannot constrain a rotation at all, since its
+    // residual is bounded by twice its own length and the inlier threshold is
+    // 2 * noise_bound. O(k^2) on a clique of a few hundred is nothing next to
+    // the FPFH and max-clique stages.
+    params.rotation_tim_graph = teaser::RobustRegistrationSolver::
+        INLIER_GRAPH_FORMULATION::COMPLETE;
 
     // Heuristic clique is much faster than exact clique for this first test.
     params.inlier_selection_mode =
@@ -764,17 +932,10 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     saveDiagnosticPointCloud(diagnosticPath("down_source.ply"), *sourceDown);
     saveDiagnosticPointCloud(diagnosticPath("down_target.ply"), *targetDown);
 
-    qDebug() << "Stage 4: TEASER++" << stepTimer.restart();
-    vtkSmartPointer<vtkMatrix4x4> teaserMatrix =
-        performTEASER(sourceDown, targetDown, normalRadius, featureRadius, 2.5);
-
-    Eigen::Matrix4f teaserPose = Eigen::Matrix4f::Identity();
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
-            teaserPose(i, j) = static_cast<float>(teaserMatrix->GetElement(i, j));
-        }
-    }
-
+    // Resolved before the solve rather than after it: the occlusal axis is an
+    // INPUT to TEASER's feature stage now - it is what orients both clouds'
+    // normals by one shared rule - as well as the sanity check on its answer
+    // that it already was.
     const Eigen::Vector3f cbctUp(static_cast<float>(settings.occlusalUpWorld[0]),
                                  static_cast<float>(settings.occlusalUpWorld[1]),
                                  static_cast<float>(settings.occlusalUpWorld[2]));
@@ -782,6 +943,18 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
                                 static_cast<float>(stlOcclusalUp[1]),
                                 static_cast<float>(stlOcclusalUp[2]));
     const bool haveOcclusalUp = cbctUp.norm() > 0.5f && stlUp.norm() > 0.5f;
+
+    qDebug() << "Stage 4: TEASER++" << stepTimer.restart();
+    vtkSmartPointer<vtkMatrix4x4> teaserMatrix =
+        performTEASER(sourceDown, targetDown, normalRadius, featureRadius, 2.5,
+                      stlUp, cbctUp);
+
+    Eigen::Matrix4f teaserPose = Eigen::Matrix4f::Identity();
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            teaserPose(i, j) = static_cast<float>(teaserMatrix->GetElement(i, j));
+        }
+    }
 
     std::vector<Eigen::Matrix4f> candidates;
     std::vector<QString> candidateNames;

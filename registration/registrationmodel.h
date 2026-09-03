@@ -55,18 +55,39 @@ public:
 
     QString buildDiagnosticPath(const QString& fileName) const;
 
-    vtkSmartPointer<vtkPolyData> cropStlInVtk(
-        vtkSmartPointer<vtkPolyData> inputMesh, float extractionThickness,
-        double occlusalUpWorldOut[3] = nullptr);
+    // What the Stage 3 crop found, so the caller can say why a registration is
+    // suspect instead of quietly registering against gingiva.
+    struct CrownCropReport {
+        int basins = 0;              // candidate regions above the gum surface
+        int crowns = 0;              // of those, accepted as teeth
+        double footprintMm2 = 0.0;   // occlusal area of the accepted crowns
+        int inputPoints = 0;
+        int keptPoints = 0;
+        bool plausible = false;      // passed the sanity gates
+    };
 
-    // Stage 3. Keeps, for every ~2 mm occlusal cell, everything within
-    // `descentBudget` of that cell's OWN top - so no arch sector is starved by
-    // a single flat plane hung off one outlier vertex. Reachability is by
-    // monotone descent from per-tooth local maxima, which cannot arrive at the
-    // palate: getting there means descending past the gingival margin and then
-    // ascending the palatal slope.
-    vtkSmartPointer<vtkPolyData> selectByMonotoneDescent(
-        vtkPolyData* leveledMesh, float descentBudget, float cellSize);
+    vtkSmartPointer<vtkPolyData> cropStlInVtk(
+        vtkSmartPointer<vtkPolyData> inputMesh,
+        const ImageRegistration::RegistrationSettings::CrownCrop& params,
+        double occlusalUpWorldOut[3] = nullptr,
+        CrownCropReport* report = nullptr);
+
+    // Stage 3 (options C + D). Estimates the gum surface as a morphological
+    // opening of the occlusal height field, takes the crowns to be what stands
+    // above it, splits those into one basin per tooth so each can be judged on
+    // its own relief and footprint, and then cuts every column AT the gum
+    // rather than a fixed depth below a cusp.
+    //
+    // The monotone descent survives from the previous design and is still the
+    // reason the crop cannot wander onto the palate: from an accepted crown a
+    // cell is reachable only downhill, and the walk stops at the gum surface.
+    // What changed is where it starts (validated crown basins, not every local
+    // maximum of the height field) and where it stops (the local gum, not
+    // `seedHeight - 10 mm`).
+    vtkSmartPointer<vtkPolyData> selectCrownBand(
+        vtkPolyData* leveledMesh,
+        const ImageRegistration::RegistrationSettings::CrownCrop& params,
+        CrownCropReport* report);
 
     // Stage 5. Once both clouds share a frame, keep only the points that have a
     // partner in the other cloud - the honest overlap, with no estimate.

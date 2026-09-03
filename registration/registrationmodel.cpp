@@ -739,8 +739,9 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     // ---------- Stage 3: source crop ----------
     qDebug() << "Stage 3: STL crop" << stepTimer.restart();
     double stlOcclusalUp[3] = {0.0, 0.0, 0.0};
-    vtkSmartPointer<vtkPolyData> croppedSourceMesh = cropStlInVtk(
-        sourceStl, static_cast<float>(settings.stlCropDescentMm), stlOcclusalUp);
+    CrownCropReport crownReport;
+    vtkSmartPointer<vtkPolyData> croppedSourceMesh =
+        cropStlInVtk(sourceStl, settings.crownCrop, stlOcclusalUp, &crownReport);
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr croppedSource =
         convertVtkToPcl(croppedSourceMesh);
@@ -871,12 +872,20 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     result.transformMatrix->DeepCopy(absoluteLockedTransform);
     result.success = true;
     result.message = "Registration completed.";
+    if (!crownReport.plausible) {
+        // The pose is still returned - it may well be fine - but the operator
+        // should know the source cloud was not a clean set of crowns.
+        result.message += " Warning: STL crown extraction looks wrong (" +
+                          std::to_string(crownReport.crowns) + " crowns, " +
+                          std::to_string(static_cast<int>(crownReport.footprintMm2)) +
+                          " mm2). Check the scan and the diagnostic crop.";
+    }
 
     // ---- residual report ----
-    // TARGET -> SOURCE. The other direction is meaningless here: the STL crop
-    // keeps ~10 mm of descent and so includes gingiva, which the crest cut
-    // deliberately excluded on the CBCT side, so about half the source points
-    // have no counterpart by construction and simply inflate the tail.
+    // TARGET -> SOURCE. The other direction is still the less useful one: the
+    // STL crop now cuts at the gingival margin while the CBCT crop cuts at the
+    // alveolar crest, a millimetre or two deeper, so some source points have no
+    // counterpart by construction and would only inflate the tail.
     {
         Eigen::Matrix4f finalPose = Eigen::Matrix4f::Identity();
         for (int i = 0; i < 4; ++i) {
@@ -1031,8 +1040,9 @@ void RegistrationModel::mutualSupportFilter(
 }
 
 vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlInVtk(
-    vtkSmartPointer<vtkPolyData> inputMesh, float extractionThickness,
-    double occlusalUpWorldOut[3]) {
+    vtkSmartPointer<vtkPolyData> inputMesh,
+    const ImageRegistration::RegistrationSettings::CrownCrop& params,
+    double occlusalUpWorldOut[3], CrownCropReport* report) {
     if (!inputMesh || inputMesh->GetNumberOfPoints() == 0) return inputMesh;
 
     // 1. Enforce True Triangles and Outward Biological Normals
@@ -1252,20 +1262,38 @@ vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlInVtk(
     }
 
     // ==========================================================
-    // 5. Per-column occlusal cut (Stage 3)
+    // 5. Crown band (Stage 3)
     // ==========================================================
-    // A single plane at finalMaxZ - thickness cannot follow the occlusal curve:
-    // the curve spreads ~9 mm across arch sectors, so one plane starves the low
-    // sectors while over-cutting the high ones. And its datum, bounds[5], is a
-    // single vertex - measured 2.26 mm above the 95th percentile of per-cell
-    // maxima on the reference STL.
+    // A single plane at finalMaxZ - thickness cannot follow the occlusal curve,
+    // and a fixed budget below every cusp cannot tell a tooth from a palate:
+    // both measure height against the wrong reference. The crowns are what
+    // stands above the LOCAL gum surface, and everything else is background
+    // however high it sits.
+    CrownCropReport crownReport;
     vtkSmartPointer<vtkPolyData> crowns =
-        selectByMonotoneDescent(alignedMesh, extractionThickness, 2.0f);
+        selectCrownBand(alignedMesh, params, &crownReport);
 
-    if (crowns == nullptr || crowns->GetNumberOfPoints() == 0) {
-        qWarning() << "Per-column crop produced nothing; returning the levelled "
-                      "mesh uncropped.";
+    // A STARVED crop is dangerous - registering a sliver of one cusp will
+    // silently produce a confident, wrong pose - so fall back to the whole
+    // levelled mesh, which is only as bad as the previous behaviour. An
+    // oversized crop is not worth falling back from for the same reason.
+    const bool starved = crowns == nullptr || crowns->GetNumberOfPoints() == 0 ||
+                         crownReport.crowns < params.minCrowns ||
+                         crownReport.footprintMm2 < params.minFootprintMm2;
+    if (starved) {
+        qWarning() << "Crown band starved (" << crownReport.crowns << "crowns,"
+                   << crownReport.footprintMm2
+                   << "mm2); falling back to the levelled mesh uncropped. Check "
+                      "the STL orientation and the diagnostic crop.";
         crowns = alignedMesh;
+        crownReport.plausible = false;
+    } else if (!crownReport.plausible) {
+        qWarning() << "Crown band is larger than a dentition ("
+                   << crownReport.crowns << "crowns," << crownReport.footprintMm2
+                   << "mm2); using it, but non-tooth surface is getting through.";
+    }
+    if (report != nullptr) {
+        *report = crownReport;
     }
 
     // ==========================================================
@@ -1293,25 +1321,57 @@ vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlInVtk(
     return restoreFilter->GetOutput();
 }
 
-vtkSmartPointer<vtkPolyData> RegistrationModel::selectByMonotoneDescent(
-    vtkPolyData* leveledMesh, float descentBudget, float cellSize) {
+// Offsets covering a disk of `radiusMm` on a grid of `cellSize`.
+static void makeDiskOffsets(double radiusMm, double cellSize,
+                            std::vector<int>& du, std::vector<int>& dv) {
+    du.clear();
+    dv.clear();
+    const int r = static_cast<int>(std::ceil(radiusMm / cellSize));
+    for (int j = -r; j <= r; ++j) {
+        for (int i = -r; i <= r; ++i) {
+            const double d =
+                std::sqrt(static_cast<double>(i) * i + static_cast<double>(j) * j) *
+                cellSize;
+            if (d <= radiusMm + 1e-6) {
+                du.push_back(i);
+                dv.push_back(j);
+            }
+        }
+    }
+}
+
+vtkSmartPointer<vtkPolyData> RegistrationModel::selectCrownBand(
+    vtkPolyData* leveledMesh,
+    const ImageRegistration::RegistrationSettings::CrownCrop& params,
+    CrownCropReport* report) {
     vtkSmartPointer<vtkPolyData> out = vtkSmartPointer<vtkPolyData>::New();
+    CrownCropReport local;
     if (leveledMesh == nullptr || leveledMesh->GetNumberOfPoints() == 0) {
+        if (report != nullptr) *report = local;
         return out;
     }
 
     const vtkIdType numPts = leveledMesh->GetNumberOfPoints();
+    local.inputPoints = static_cast<int>(numPts);
+
+    const double cellSize = std::max(0.25, params.cellSizeMm);
+    const float cut = static_cast<float>(params.cutOffsetMm);
+    const float maxRelief = static_cast<float>(params.maxCrownReliefMm);
+
     double bounds[6];
     leveledMesh->GetBounds(bounds);
-
     const int nu = static_cast<int>((bounds[1] - bounds[0]) / cellSize) + 1;
     const int nv = static_cast<int>((bounds[3] - bounds[2]) / cellSize) + 1;
-    if (nu < 3 || nv < 3) {
+    if (nu < 5 || nv < 5) {
+        if (report != nullptr) *report = local;
         return out;
     }
     const size_t numCells = static_cast<size_t>(nu) * static_cast<size_t>(nv);
-    const float kNoFloor = std::numeric_limits<float>::max();
+    const double cellArea = cellSize * cellSize;
 
+    // ==========================================================
+    // Occlusal height field
+    // ==========================================================
     std::vector<float> top(numCells, -std::numeric_limits<float>::max());
     std::vector<int> count(numCells, 0);
     std::vector<int> cellOf(static_cast<size_t>(numPts), -1);
@@ -1331,8 +1391,8 @@ vtkSmartPointer<vtkPolyData> RegistrationModel::selectByMonotoneDescent(
         }
     }
 
-    // 3x3 median: drops the single-vertex spikes that made a raw max useless as
-    // a datum, without smoothing away real cusps.
+    // 3x3 median: drops the single-vertex spikes that make a raw per-cell max
+    // useless as a datum, without smoothing away real cusps.
     std::vector<float> height = top;
     std::vector<float> window;
     for (int v = 0; v < nv; ++v) {
@@ -1363,111 +1423,346 @@ vtkSmartPointer<vtkPolyData> RegistrationModel::selectByMonotoneDescent(
         }
     }
 
-    // One seed per tooth: the strict max of a ~8 mm neighbourhood, which is
-    // narrower than a crown, so every cusp seeds its own descent and no sector
-    // depends on another sector's height.
-    const int seedWin = std::max(1, static_cast<int>(std::lround(4.0 / cellSize)));
-    std::vector<size_t> seeds;
+    // ==========================================================
+    // C. The gum surface, as a morphological opening of the height field
+    // ==========================================================
+    // An opening keeps only what a disk of `backgroundRadiusMm` can sit on. The
+    // dentition band is narrower than that disk, so the disk falls to the gum
+    // beside it and the opening tracks the gum under the crowns. It is blind to
+    // absolute height, which is exactly why a palate or a plaster flange reads
+    // as background no matter how high it sits.
+    std::vector<int> du;
+    std::vector<int> dv;
+    makeDiskOffsets(params.backgroundRadiusMm, cellSize, du, dv);
+    const size_t numOffsets = du.size();
+
+    std::vector<float> gum(numCells, 0.0f);
+    std::vector<float> eroded(numCells, 0.0f);
+
     for (int v = 0; v < nv; ++v) {
         for (int u = 0; u < nu; ++u) {
             const size_t c = static_cast<size_t>(v) * nu + static_cast<size_t>(u);
             if (count[c] == 0) {
                 continue;
             }
-            bool isMax = true;
-            for (int dv = -seedWin; dv <= seedWin && isMax; ++dv) {
-                for (int du = -seedWin; du <= seedWin && isMax; ++du) {
-                    if (du == 0 && dv == 0) {
-                        continue;
-                    }
-                    const int uu = u + du;
-                    const int vv = v + dv;
-                    if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
-                        continue;
-                    }
-                    const size_t c2 =
-                        static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
-                    if (count[c2] == 0) {
-                        continue;
-                    }
-                    if (height[c2] > height[c]) {
-                        isMax = false;
-                    }
-                }
-            }
-            if (isMax) {
-                seeds.push_back(c);
-            }
-        }
-    }
-
-    std::sort(seeds.begin(), seeds.end(),
-              [&height](size_t a, size_t b) { return height[a] > height[b]; });
-
-    // Monotone descent. A cell is reachable only by going DOWNHILL from a seed,
-    // and only until the budget is spent. That is what keeps the palate out: to
-    // arrive there you must descend past the gingival margin and then climb the
-    // palatal slope, and climbing is not allowed.
-    std::vector<float> floorZ(numCells, kNoFloor);
-    std::vector<int> visitMark(numCells, -1);
-    int seedId = 0;
-
-    for (const size_t seed : seeds) {
-        const float budgetFloor = height[seed] - descentBudget;
-        std::priority_queue<std::pair<float, size_t>> frontier;
-        frontier.push({height[seed], seed});
-        visitMark[seed] = seedId;
-
-        while (!frontier.empty()) {
-            const size_t c = frontier.top().second;
-            frontier.pop();
-            if (floorZ[c] > budgetFloor) {
-                floorZ[c] = budgetFloor;
-            }
-
-            const int u = static_cast<int>(c % static_cast<size_t>(nu));
-            const int v = static_cast<int>(c / static_cast<size_t>(nu));
-            const int du[4] = {1, -1, 0, 0};
-            const int dv[4] = {0, 0, 1, -1};
-            for (int d = 0; d < 4; ++d) {
-                const int uu = u + du[d];
-                const int vv = v + dv[d];
+            float lo = height[c];
+            for (size_t q = 0; q < numOffsets; ++q) {
+                const int uu = u + du[q];
+                const int vv = v + dv[q];
                 if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
                     continue;
                 }
                 const size_t c2 =
                     static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
-                if (count[c2] == 0 || visitMark[c2] == seedId) {
+                if (count[c2] == 0) {
                     continue;
                 }
-                if (height[c2] > height[c]) {
-                    continue;   // uphill: not reachable
+                if (height[c2] < lo) {
+                    lo = height[c2];
                 }
-                if (height[c2] < budgetFloor) {
-                    continue;   // budget spent
+            }
+            // The background may not sit further than maxRelief below the
+            // surface. Without this a mandibular model's lingual trench, ~20 mm
+            // deep, drags the estimate down with it and the cut takes 20 mm of
+            // gingiva along with the crown.
+            eroded[c] = std::max(lo, height[c] - maxRelief);
+        }
+    }
+
+    for (int v = 0; v < nv; ++v) {
+        for (int u = 0; u < nu; ++u) {
+            const size_t c = static_cast<size_t>(v) * nu + static_cast<size_t>(u);
+            if (count[c] == 0) {
+                continue;
+            }
+            float hi = eroded[c];
+            for (size_t q = 0; q < numOffsets; ++q) {
+                const int uu = u + du[q];
+                const int vv = v + dv[q];
+                if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
+                    continue;
                 }
-                visitMark[c2] = seedId;
-                frontier.push({height[c2], c2});
+                const size_t c2 =
+                    static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
+                if (count[c2] == 0) {
+                    continue;
+                }
+                if (eroded[c2] > hi) {
+                    hi = eroded[c2];
+                }
+            }
+            // The dilation can only raise the floor, but clamp again so the
+            // guarantee holds for every cell rather than on average.
+            gum[c] = std::min(std::max(hi, height[c] - maxRelief), height[c]);
+        }
+    }
+
+    std::vector<float> elev(numCells, 0.0f);
+    for (size_t c = 0; c < numCells; ++c) {
+        if (count[c] > 0) {
+            elev[c] = height[c] - gum[c];
+        }
+    }
+
+    // ==========================================================
+    // D.1 Crown mask, by hysteresis on the elevation
+    // ==========================================================
+    // Seeding high and growing low keeps the crown whole: the seed level is
+    // reached only on the occlusal table, and the flood level carries the
+    // region down the buccal and lingual walls to the gum.
+    const float seedElev = static_cast<float>(params.seedElevationMm);
+    const float floodElev = static_cast<float>(params.floodElevationMm);
+
+    std::vector<char> mask(numCells, 0);
+    std::queue<size_t> pending;
+    for (size_t c = 0; c < numCells; ++c) {
+        if (count[c] > 0 && elev[c] >= seedElev) {
+            mask[c] = 1;
+            pending.push(c);
+        }
+    }
+    const int du8[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+    const int dv8[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+    while (!pending.empty()) {
+        const size_t c = pending.front();
+        pending.pop();
+        const int u = static_cast<int>(c % static_cast<size_t>(nu));
+        const int v = static_cast<int>(c / static_cast<size_t>(nu));
+        for (int d = 0; d < 8; ++d) {
+            const int uu = u + du8[d];
+            const int vv = v + dv8[d];
+            if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
+                continue;
+            }
+            const size_t c2 = static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
+            if (count[c2] == 0 || mask[c2] != 0 || elev[c2] < floodElev) {
+                continue;
+            }
+            mask[c2] = 1;
+            pending.push(c2);
+        }
+    }
+
+    // ==========================================================
+    // D.2 Split the mask into one basin per tooth
+    // ==========================================================
+    // Flooding downhill in elevation from the local maxima parts touching
+    // crowns at their interproximal saddle, so each tooth can be judged on its
+    // own relief and footprint rather than as part of one arch-long blob.
+    std::vector<size_t> order;
+    order.reserve(numCells);
+    for (size_t c = 0; c < numCells; ++c) {
+        if (mask[c] != 0) {
+            order.push_back(c);
+        }
+    }
+    std::sort(order.begin(), order.end(),
+              [&elev](size_t a, size_t b) { return elev[a] > elev[b]; });
+
+    std::vector<int> basin(numCells, -1);
+    std::vector<size_t> basinPeak;
+    for (const size_t c : order) {
+        const int u = static_cast<int>(c % static_cast<size_t>(nu));
+        const int v = static_cast<int>(c / static_cast<size_t>(nu));
+        int label = -1;
+        float bestPeak = -std::numeric_limits<float>::max();
+        for (int d = 0; d < 8; ++d) {
+            const int uu = u + du8[d];
+            const int vv = v + dv8[d];
+            if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
+                continue;
+            }
+            const size_t c2 = static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
+            if (basin[c2] < 0) {
+                continue;
+            }
+            const float peak = elev[basinPeak[static_cast<size_t>(basin[c2])]];
+            if (peak > bestPeak) {
+                bestPeak = peak;
+                label = basin[c2];
             }
         }
-        ++seedId;
+        if (label < 0) {
+            basin[c] = static_cast<int>(basinPeak.size());
+            basinPeak.push_back(c);
+        } else {
+            basin[c] = label;
+        }
     }
+    local.basins = static_cast<int>(basinPeak.size());
+
+    // Largest disk that fits inside each basin's own footprint, by two-pass
+    // chamfer. Only needed when the width gate is switched on.
+    std::vector<float> distToEdge;
+    if (params.maxBasinRadiusMm > 0.0) {
+        distToEdge.assign(numCells, 0.0f);
+        for (size_t c = 0; c < numCells; ++c) {
+            distToEdge[c] = (mask[c] != 0) ? std::numeric_limits<float>::max() : 0.0f;
+        }
+        const float wOrtho = static_cast<float>(cellSize);
+        const float wDiag = static_cast<float>(cellSize * 1.4142135623730951);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t k = 0; k < numCells; ++k) {
+                const size_t c = (pass == 0) ? k : (numCells - 1 - k);
+                if (mask[c] == 0) {
+                    continue;
+                }
+                const int u = static_cast<int>(c % static_cast<size_t>(nu));
+                const int v = static_cast<int>(c / static_cast<size_t>(nu));
+                float best = distToEdge[c];
+                for (int d = 0; d < 8; ++d) {
+                    const int uu = u + du8[d];
+                    const int vv = v + dv8[d];
+                    const float w = (du8[d] != 0 && dv8[d] != 0) ? wDiag : wOrtho;
+                    if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
+                        best = std::min(best, w);
+                        continue;
+                    }
+                    const size_t c2 =
+                        static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
+                    const float neighbour = (mask[c2] != 0) ? distToEdge[c2] : 0.0f;
+                    if (neighbour + w < best) {
+                        best = neighbour + w;
+                    }
+                }
+                distToEdge[c] = best;
+            }
+        }
+    }
+
+    // ==========================================================
+    // D.3 Accept the basins that look like teeth
+    // ==========================================================
+    const size_t numBasins = basinPeak.size();
+    std::vector<int> basinCells(numBasins, 0);
+    std::vector<float> basinRadius(numBasins, 0.0f);
+    for (size_t c = 0; c < numCells; ++c) {
+        const int b = basin[c];
+        if (b < 0) {
+            continue;
+        }
+        ++basinCells[static_cast<size_t>(b)];
+        if (!distToEdge.empty() && distToEdge[c] > basinRadius[static_cast<size_t>(b)]) {
+            basinRadius[static_cast<size_t>(b)] = distToEdge[c];
+        }
+    }
+
+    std::vector<char> accepted(numBasins, 0);
+    for (size_t b = 0; b < numBasins; ++b) {
+        const float relief = elev[basinPeak[b]];
+        const double area = basinCells[b] * cellArea;
+        if (relief < params.minBasinReliefMm) continue;
+        if (area < params.minBasinAreaMm2) continue;
+        if (params.maxBasinAreaMm2 > 0.0 && area > params.maxBasinAreaMm2) continue;
+        if (params.maxBasinRadiusMm > 0.0 &&
+            basinRadius[b] > params.maxBasinRadiusMm) {
+            continue;
+        }
+        accepted[b] = 1;
+        ++local.crowns;
+        local.footprintMm2 += area;
+    }
+
+    // ==========================================================
+    // D.4 Grow each accepted crown down its own walls
+    // ==========================================================
+    // Monotone descent, seeded from every cell of every accepted basin - not
+    // only their peaks, because a groove between two cusps of the same tooth
+    // would otherwise strand the lower cusp. The walk stops where the surface
+    // meets the gum, so it cannot cross a gingival margin onto the palate: it
+    // would have to descend past the margin and then climb, and climbing is not
+    // allowed.
+    std::vector<char> reached(numCells, 0);
+    std::priority_queue<std::pair<float, size_t>> frontier;
+    for (size_t c = 0; c < numCells; ++c) {
+        const int b = basin[c];
+        if (b >= 0 && accepted[static_cast<size_t>(b)] != 0) {
+            reached[c] = 1;
+            frontier.push({height[c], c});
+        }
+    }
+    const int du4[4] = {1, -1, 0, 0};
+    const int dv4[4] = {0, 0, 1, -1};
+    while (!frontier.empty()) {
+        const size_t c = frontier.top().second;
+        frontier.pop();
+        const int u = static_cast<int>(c % static_cast<size_t>(nu));
+        const int v = static_cast<int>(c / static_cast<size_t>(nu));
+        for (int d = 0; d < 4; ++d) {
+            const int uu = u + du4[d];
+            const int vv = v + dv4[d];
+            if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
+                continue;
+            }
+            const size_t c2 = static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
+            if (count[c2] == 0 || reached[c2] != 0) {
+                continue;
+            }
+            if (height[c2] > height[c]) {
+                continue;  // uphill: not reachable
+            }
+            if (height[c2] < gum[c2] + cut) {
+                continue;  // arrived at the gum
+            }
+            reached[c2] = 1;
+            frontier.push({height[c2], c2});
+        }
+    }
+
+    // ==========================================================
+    // Cut every column at the gum surface
+    // ==========================================================
+    // Bilinear rather than nearest-cell: the gum estimate is a smooth surface
+    // sampled on a 1 mm grid, and a nearest-cell lookup makes the cut a
+    // staircase that punches rectangular holes through the middle of a crown.
+    auto sampleGum = [&](double x, double y, size_t fallbackCell) -> float {
+        const double fu = (x - bounds[0]) / cellSize - 0.5;
+        const double fv = (y - bounds[2]) / cellSize - 0.5;
+        const int u0 = static_cast<int>(std::floor(fu));
+        const int v0 = static_cast<int>(std::floor(fv));
+        const double tu = fu - u0;
+        const double tv = fv - v0;
+        double acc = 0.0;
+        double wsum = 0.0;
+        for (int j = 0; j < 2; ++j) {
+            for (int i = 0; i < 2; ++i) {
+                const int uu = u0 + i;
+                const int vv = v0 + j;
+                if (uu < 0 || uu >= nu || vv < 0 || vv >= nv) {
+                    continue;
+                }
+                const size_t c2 =
+                    static_cast<size_t>(vv) * nu + static_cast<size_t>(uu);
+                if (count[c2] == 0) {
+                    continue;
+                }
+                const double w = (i == 0 ? 1.0 - tu : tu) * (j == 0 ? 1.0 - tv : tv);
+                acc += w * gum[c2];
+                wsum += w;
+            }
+        }
+        if (wsum < 1e-6) {
+            return gum[fallbackCell];
+        }
+        return static_cast<float>(acc / wsum);
+    };
 
     std::vector<vtkIdType> remap(static_cast<size_t>(numPts), -1);
     vtkNew<vtkPoints> pts;
     for (vtkIdType id = 0; id < numPts; ++id) {
         const int c = cellOf[static_cast<size_t>(id)];
-        if (c < 0 || floorZ[static_cast<size_t>(c)] == kNoFloor) {
+        if (c < 0 || reached[static_cast<size_t>(c)] == 0) {
             continue;
         }
         double p[3];
         leveledMesh->GetPoint(id, p);
-        if (static_cast<float>(p[2]) < floorZ[static_cast<size_t>(c)]) {
+        if (static_cast<float>(p[2]) < sampleGum(p[0], p[1], static_cast<size_t>(c)) + cut) {
             continue;
         }
         remap[static_cast<size_t>(id)] = pts->InsertNextPoint(p);
     }
     out->SetPoints(pts);
+    local.keptPoints = static_cast<int>(pts->GetNumberOfPoints());
 
     // Carry over whole triangles so the diagnostic STL writer still works.
     leveledMesh->BuildCells();
@@ -1492,9 +1787,21 @@ vtkSmartPointer<vtkPolyData> RegistrationModel::selectByMonotoneDescent(
     }
     out->SetPolys(tris);
 
-    qDebug() << "Stage 3: seeds =" << static_cast<int>(seeds.size()) << ", kept"
-             << static_cast<int>(pts->GetNumberOfPoints()) << "/"
-             << static_cast<int>(numPts) << "points";
+    local.plausible = local.crowns >= params.minCrowns &&
+                      local.crowns <= params.maxCrowns &&
+                      local.footprintMm2 >= params.minFootprintMm2 &&
+                      local.footprintMm2 <= params.maxFootprintMm2 &&
+                      local.keptPoints > 0;
+
+    qDebug().nospace() << "Stage 3 crown band: " << local.crowns << "/"
+                       << local.basins << " basins accepted, footprint "
+                       << local.footprintMm2 << " mm2, kept " << local.keptPoints
+                       << "/" << local.inputPoints << " points"
+                       << (local.plausible ? "" : "  [IMPLAUSIBLE]");
+
+    if (report != nullptr) {
+        *report = local;
+    }
     return out;
 }
 
@@ -1504,8 +1811,11 @@ void RegistrationModel::saveDiagnosticCrop(
         return;
     }
 
-    // Confined entirely inside the Math model
-    vtkSmartPointer<vtkPolyData> croppedMesh = cropStlInVtk(inputStl, 8.0f);
+    // The parameters the pipeline actually uses, so the diagnostic STL shows
+    // what ran. This used to pass a hardcoded 8.0 against a pipeline value of
+    // 10.0, and therefore wrote a crop nobody had registered with.
+    const ImageRegistration::RegistrationSettings::CrownCrop defaults;
+    vtkSmartPointer<vtkPolyData> croppedMesh = cropStlInVtk(inputStl, defaults);
 
     if (QCoreApplication::arguments().contains("--debug-files")) {
         vtkSmartPointer<vtkSTLWriter> writer =

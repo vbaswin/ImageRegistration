@@ -110,6 +110,24 @@ void MainWindow::setupUI()
         "every tooth; far below -350 the surface pins to the flat mask face\n"
         "and the shading normals degrade. -350 is the measured optimum.");
 
+    // Which crop cuts the STL down to its crowns before registration. Seeded
+    // from the engine default like the spin boxes above.
+    using CropMethod = ImageRegistration::RegistrationSettings::CrownCrop::Method;
+    m_stlCropCombo = new QComboBox(m_rightControlsWidget);
+    m_stlCropCombo->addItem("Classical", static_cast<int>(CropMethod::Classical));
+    m_stlCropCombo->addItem("Legacy", static_cast<int>(CropMethod::Legacy));
+    m_stlCropCombo->addItem("Off", static_cast<int>(CropMethod::Off));
+    m_stlCropCombo->setCurrentIndex(m_stlCropCombo->findData(
+        static_cast<int>(defaultSettings.crownCrop.method)));
+    m_stlCropCombo->setToolTip(
+        "How the STL is cut down to the tooth crowns before registration.\n\n"
+        "Classical: 3-D tooth/gum segmentation of the mesh. Handles closed\n"
+        "models with a base, flat plates and flaps in the export, and keeps\n"
+        "whole crowns. Falls back to Legacy if it cannot level the scan.\n\n"
+        "Legacy: the previous height-field crop, kept for comparison.\n\n"
+        "Off: the STL is registered as loaded. Use it for scans that are\n"
+        "already cut down to the crowns.");
+
     // The slider shifts the volume transfer functions along the scalar axis.
     // Its real starting value is chosen per series in
     // applySuggestedRangeShift(); 0 is the no-shift identity.
@@ -203,6 +221,7 @@ void MainWindow::setupUI()
     vLayout->addSpacing(12);
     addFieldRow("Enamel isovalue (fallback)", m_enamelIsoSpin);
     addFieldRow("Full jaw isovalue", m_fullJawIsoSpin);
+    addFieldRow("STL crown crop", m_stlCropCombo);
     vLayout->addSpacing(12);
     addFieldRow("Volume range shift", m_rangeShiftSpin);
     vLayout->addWidget(m_rangeShiftSlider);
@@ -717,10 +736,12 @@ void MainWindow::updateAutoAccuracyDisplay(
         QString::number(result.autoResidualRms, 'f', 3) + " mm");
 
     m_autoDetailLabel->setText(
-        QString("median %1 mm | %2% under 0.5 mm\n%3 CBCT surface points")
+        QString("median %1 mm | %2% under 0.5 mm\n%3 CBCT surface points\nSTL crop: %4")
             .arg(QString::number(result.autoResidualP50, 'f', 3))
             .arg(QString::number(result.autoResidualWithin05, 'f', 1))
-            .arg(result.autoResidualPoints));
+            .arg(result.autoResidualPoints)
+            .arg(QString::fromStdString(result.stlCropMethod)));
+    m_autoDetailLabel->setToolTip(QString::fromStdString(result.stlCropSummary));
 
     // Same thresholds as the picked-point box so the two read alike.
     const QString colour = result.autoResidualRms < 1.0   ? "#3fa34d"
@@ -817,8 +838,10 @@ void MainWindow::onAutoRegisterClicked(bool checked) {
         timer.start();
 
         ImageRegistration::RegistrationResult result =
-            m_regVM->performRegistration(m_enamelIsoSpin->value(),
-                                         m_fullJawIsoSpin->value());
+            m_regVM->performRegistration(
+                m_enamelIsoSpin->value(), m_fullJawIsoSpin->value(),
+                static_cast<ImageRegistration::RegistrationSettings::CrownCrop::Method>(
+                    m_stlCropCombo->currentData().toInt()));
 
         qDebug() << "Execution Time:" << timer.elapsed() / 1000.0 << "s.";
 
@@ -835,6 +858,7 @@ void MainWindow::onAutoRegisterClicked(bool checked) {
             return;
         }
 
+        qDebug().noquote() << "Registration:" << QString::fromStdString(result.message);
         setStlRegistrationState(result.transformMatrix.GetPointer(), true);
         updateAutoAccuracyDisplay(result);
         updateRmsDisplay(m_regVM->calculateRMS());

@@ -1,2 +1,7 @@
 .qtcreator
 /ImageRegistration.pro.user
+/dist
+/build
+/debug_dump
+/tools
+/.claude

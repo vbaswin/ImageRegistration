@@ -17,6 +17,7 @@ Compile (all under registration/):
 
     registrationmodel.cpp          the pipeline
     dentalregistrationengine.cpp   the entry point
+    stlcrownsegmenter.cpp          cuts the STL down to its tooth crowns
     toothlabelvolume.cpp           reads the CNN segmentation
     vtkimagesurfaceextractor.cpp   contours the CBCT volume
 
@@ -180,6 +181,18 @@ thresholdMax. What they mean now:
 enableDiagnostics / diagnosticsDirectory are a debug aid that dumps
 intermediate point clouds. Leave them off in an integration.
 
+crownCrop.method picks how the STL is cut down to its crowns:
+
+    Classical (default)  3-D tooth/gum segmentation of the mesh. Works on
+                         open scans and on closed models with a base, and
+                         ignores flat plates or flaps in the export. If it
+                         cannot level the scan it falls back to Legacy and
+                         the result message says so.
+    Legacy               the previous height-field crop.
+    Off                  the STL is registered as loaded. Only for scans that
+                         are already cut down to the crowns - with a full
+                         model it registers gingiva and base too.
+
 
 ================================================================================
 6. WHAT THE RESULT CONTAINS
@@ -189,8 +202,12 @@ Populated:
 
     success              bool    false means nothing usable came back
     message              string  status, including a warning when the STL crown
-                                 crop looks implausible
+                                 crop looks implausible, and a note when the
+                                 classical crop fell back to the legacy one
     transformMatrix      vtkMatrix4x4    STL -> image frame
+    stlCropMethod        string  which STL crop ran: classical, legacy, off, or
+                                 "legacy, after classical failed"
+    stlCropSummary       string  one line on what that crop found
 
     autoResidualValid    bool    false if the residual could not be computed
     autoResidualRms      double  mm, RMS over the BEST 50% of points. Trimmed

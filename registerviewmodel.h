@@ -43,8 +43,10 @@ public:
  bool hasStl() const;
  bool hasDicom() const;
 
- ImageRegistration::RegistrationResult performRegistration(double enamelIso,
-                                                          double fullJawIso);
+ ImageRegistration::RegistrationResult performRegistration(
+     double enamelIso, double fullJawIso,
+     ImageRegistration::RegistrationSettings::CrownCrop::Method stlCropMethod =
+         ImageRegistration::RegistrationSettings::CrownCrop::Method::Classical);
 
 signals:
  void dataLoaded();

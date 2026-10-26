@@ -58,19 +58,35 @@ public:
     // What the Stage 3 crop found, so the caller can say why a registration is
     // suspect instead of quietly registering against gingiva.
     struct CrownCropReport {
-        int basins = 0;              // candidate regions above the gum surface
-        int crowns = 0;              // of those, accepted as teeth
-        double footprintMm2 = 0.0;   // occlusal area of the accepted crowns
+        std::string method;          // which crop actually ran
+        std::string summary;         // one line: what it found
+        int basins = 0;              // legacy: candidate regions above the gum
+        int crowns = 0;              // legacy: of those, accepted as teeth
+        double footprintMm2 = 0.0;   // legacy: occlusal area of those crowns
+        double crownAreaMm2 = 0.0;   // classical: crown surface area
+        int cuspTips = 0;            // classical/off: tips on the occlusal plane
         int inputPoints = 0;
         int keptPoints = 0;
         bool plausible = false;      // passed the sanity gates
+        bool fellBack = false;       // classical failed; legacy ran instead
     };
 
+    // Stage 3. Dispatches on params.method: Classical (StlCrownSegmenter, with
+    // the legacy crop as its fallback), Legacy, or Off (the STL as loaded; only
+    // its occlusal axis is estimated).
     vtkSmartPointer<vtkPolyData> cropStlInVtk(
         vtkSmartPointer<vtkPolyData> inputMesh,
         const ImageRegistration::RegistrationSettings::CrownCrop& params,
         double occlusalUpWorldOut[3] = nullptr,
         CrownCropReport* report = nullptr);
+
+    // The previous Stage 3: PCA levelling, a boundary-edge polarity check and
+    // the height-field crown band (selectCrownBand). Kept for A/B comparison
+    // and as the fallback when the classical crop cannot level a scan.
+    vtkSmartPointer<vtkPolyData> cropStlLegacy(
+        vtkSmartPointer<vtkPolyData> inputMesh,
+        const ImageRegistration::RegistrationSettings::CrownCrop& params,
+        double occlusalUpWorldOut[3], CrownCropReport* report);
 
     // Stage 3 (options C + D). Estimates the gum surface as a morphological
     // opening of the occlusal height field, takes the crowns to be what stands

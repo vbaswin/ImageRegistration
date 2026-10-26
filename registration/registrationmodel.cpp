@@ -2,6 +2,7 @@
 // #include <unordered_map>
 // #include <utility>
 #include "registrationmodel.h"
+#include "stlcrownsegmenter.h"
 
 #include <pcl/common/common.h>
 #include <pcl/common/io.h>
@@ -910,6 +911,9 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     CrownCropReport crownReport;
     vtkSmartPointer<vtkPolyData> croppedSourceMesh =
         cropStlInVtk(sourceStl, settings.crownCrop, stlOcclusalUp, &crownReport);
+    qDebug().noquote() << "Stage 3 STL crop [" +
+                              QString::fromStdString(crownReport.method) + "]:"
+                       << QString::fromStdString(crownReport.summary);
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr croppedSource =
         convertVtkToPcl(croppedSourceMesh);
@@ -1048,11 +1052,16 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     if (!crownReport.plausible) {
         // The pose is still returned - it may well be fine - but the operator
         // should know the source cloud was not a clean set of crowns.
-        result.message += " Warning: STL crown extraction looks wrong (" +
-                          std::to_string(crownReport.crowns) + " crowns, " +
-                          std::to_string(static_cast<int>(crownReport.footprintMm2)) +
-                          " mm2). Check the scan and the diagnostic crop.";
+        result.message += " Warning: STL crown extraction looks wrong [" +
+                          crownReport.method + ": " + crownReport.summary +
+                          "]. Check the scan and the diagnostic crop.";
+    } else if (crownReport.fellBack) {
+        result.message += " Note: the classical STL crown crop could not process "
+                          "this scan, so the legacy crop was used [" +
+                          crownReport.summary + "].";
     }
+    result.stlCropMethod = crownReport.method;
+    result.stlCropSummary = crownReport.summary;
 
     // ---- residual report ----
     // TARGET -> SOURCE. The other direction is still the less useful one: the
@@ -1213,6 +1222,78 @@ void RegistrationModel::mutualSupportFilter(
 }
 
 vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlInVtk(
+    vtkSmartPointer<vtkPolyData> inputMesh,
+    const ImageRegistration::RegistrationSettings::CrownCrop& params,
+    double occlusalUpWorldOut[3], CrownCropReport* report) {
+    using Method = ImageRegistration::RegistrationSettings::CrownCrop::Method;
+
+    if (params.method == Method::Legacy) {
+        return cropStlLegacy(inputMesh, params, occlusalUpWorldOut, report);
+    }
+    if (!inputMesh || inputMesh->GetNumberOfPoints() == 0) return inputMesh;
+
+    const bool segment = params.method == Method::Classical;
+    const ImageRegistration::StlCrownSegmenter::Result found =
+        ImageRegistration::StlCrownSegmenter::run(inputMesh, params.classical,
+                                                  segment);
+
+    CrownCropReport local;
+    local.inputPoints = found.inputPoints;
+    local.cuspTips = found.cuspTips;
+
+    if (!segment) {
+        // Off: the STL is registered exactly as loaded - for scans already cut
+        // down to the crowns, which any crop would only eat into. Only the
+        // occlusal axis is taken from the levelling, and only if it held; an
+        // unknown axis is safer than a wrong one, which would make TEASER throw
+        // away its correct pose.
+        local.method = "off";
+        local.summary = "STL used as loaded; " + found.summary;
+        local.keptPoints = static_cast<int>(inputMesh->GetNumberOfPoints());
+        local.plausible = found.levelled;
+        if (occlusalUpWorldOut != nullptr) {
+            for (int k = 0; k < 3; ++k) {
+                occlusalUpWorldOut[k] = found.levelled ? found.occlusalUpWorld[k] : 0.0;
+            }
+        }
+        if (report != nullptr) {
+            *report = local;
+        }
+        return inputMesh;
+    }
+
+    if (!found.plausible || found.crowns == nullptr ||
+        found.crowns->GetNumberOfPoints() == 0) {
+        qWarning().noquote() << "Classical crown extraction failed ("
+                             << QString::fromStdString(found.summary)
+                             << "); falling back to the legacy crop.";
+        vtkSmartPointer<vtkPolyData> legacy =
+            cropStlLegacy(inputMesh, params, occlusalUpWorldOut, report);
+        if (report != nullptr) {
+            report->method = "legacy, after classical failed";
+            report->summary += " | classical: " + found.summary;
+            report->fellBack = true;
+        }
+        return legacy;
+    }
+
+    local.method = "classical";
+    local.summary = found.summary;
+    local.crownAreaMm2 = found.crownAreaMm2;
+    local.keptPoints = found.crownPoints;
+    local.plausible = true;
+    if (occlusalUpWorldOut != nullptr) {
+        for (int k = 0; k < 3; ++k) {
+            occlusalUpWorldOut[k] = found.occlusalUpWorld[k];
+        }
+    }
+    if (report != nullptr) {
+        *report = local;
+    }
+    return found.crowns;
+}
+
+vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlLegacy(
     vtkSmartPointer<vtkPolyData> inputMesh,
     const ImageRegistration::RegistrationSettings::CrownCrop& params,
     double occlusalUpWorldOut[3], CrownCropReport* report) {
@@ -1465,6 +1546,13 @@ vtkSmartPointer<vtkPolyData> RegistrationModel::cropStlInVtk(
                    << crownReport.crowns << "crowns," << crownReport.footprintMm2
                    << "mm2); using it, but non-tooth surface is getting through.";
     }
+    crownReport.method = "legacy";
+    crownReport.summary =
+        std::to_string(crownReport.crowns) + " crowns, " +
+        std::to_string(static_cast<int>(crownReport.footprintMm2)) + " mm2, kept " +
+        std::to_string(crownReport.keptPoints) + "/" +
+        std::to_string(crownReport.inputPoints) + " points" +
+        (starved ? ", starved: the levelled mesh is used uncropped" : "");
     if (report != nullptr) {
         *report = crownReport;
     }

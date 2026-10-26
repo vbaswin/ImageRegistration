@@ -11,6 +11,7 @@
 #include <vtkVolume.h>
 #include <vtkVolumeProperty.h>
 
+#include <QComboBox>
 #include <QGroupBox>
 #include <QLabel>
 #include <QMainWindow>
@@ -97,6 +98,9 @@ public slots:
     // surfaces at. Editable because the right value depends on the series.
     QSpinBox* m_enamelIsoSpin = nullptr;
     QSpinBox* m_fullJawIsoSpin = nullptr;
+
+    // Which STL crown crop Auto Register runs (Classical / Legacy / Off).
+    QComboBox* m_stlCropCombo = nullptr;
     QPushButton *m_autoRegisterBtn = nullptr;
     QPushButton* m_selectPointsBtn = nullptr;
     QPushButton* m_clearSelectPointsBtn = nullptr;

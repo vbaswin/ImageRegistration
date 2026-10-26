@@ -51,7 +51,8 @@ double RegisterViewModel::suggestVolumeRangeShift() const
     return m_dataLoader->suggestVolumeRangeShift();
 }
 ImageRegistration::RegistrationResult RegisterViewModel::performRegistration(
-    double enamelIso, double fullJawIso) {
+    double enamelIso, double fullJawIso,
+    ImageRegistration::RegistrationSettings::CrownCrop::Method stlCropMethod) {
     if (!hasStl() || !hasDicom()) {
         ImageRegistration::RegistrationResult guard;
         guard.success = false;
@@ -69,6 +70,7 @@ ImageRegistration::RegistrationResult RegisterViewModel::performRegistration(
     settings.fullJawIsoValue = fullJawIso;
     // Fallback-only; ignored when input.toothLabels is set.
     settings.enamelIsoValue = enamelIso;
+    settings.crownCrop.method = stlCropMethod;
     settings.imageAlreadyThresholded = false;
     settings.enableDiagnostics = true;
     settings.diagnosticsDirectory =

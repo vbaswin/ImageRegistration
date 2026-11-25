@@ -4,6 +4,8 @@
 #include <vtkCellData.h>
 #include <vtkClipPolyData.h>
 #include <vtkColorTransferFunction.h>
+#include <vtkDICOMMetaData.h>
+#include <vtkErrorCode.h>
 #include <vtkFloatArray.h>
 #include <vtkMath.h>
 #include <vtkPlane.h>
@@ -16,10 +18,15 @@
 #include <vtkTriangle.h>
 #include <vtkTriangleFilter.h>
 
+#include <map>
+#include <string>
+#include <vector>
+
 #include <Eigen/Dense>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 
 #include "registration/vtkimagesurfaceextractor.h"
 #include "vtkSmartPointer.h"
@@ -163,27 +170,82 @@ bool DataLoader::loadDicom(const QString &folderPath)
         return false;
     }
 
-    dir.setNameFilters(QStringList() << "*.dcm" << "*.ima");
-    dir.setFilter(QDir::Files | QDir::NoSymLinks);
-    dir.setSorting(QDir::Name);
+    // An export folder can hold more than the volume - HDXWILL CDs put 256x256
+    // RGB screenshots, each a series of its own, beside the CT slices.
+    // vtkDICOMReader rejects a file list whose images differ in size or pixel
+    // format ("Inconsistent pixel info") and hands back an empty volume, so
+    // sort the folder into series and read only the volume. vtkDICOMDirectory
+    // also skips non-DICOM files (a temp_seg_5class.nii.gz left in the folder)
+    // and follows a DICOMDIR when the folder has one.
+    vtkNew<vtkDICOMDirectory> finder;
+    finder->SetDirectoryName(folderPath.toUtf8().constData());
+    finder->RequirePixelDataOn();
+    finder->Update();
 
-    QFileInfoList fileList = dir.entryInfoList();
-
-    // if no files have extensions, grab everything
-    if (fileList.isEmpty()) {
-        dir.setNameFilters(QStringList());
-        fileList = dir.entryInfoList();
-    }
-    if (fileList.isEmpty()) {
-        qWarning() << "No files found in dir";
+    const int numSeries = finder->GetNumberOfSeries();
+    if (numSeries == 0) {
+        qWarning() << "No DICOM images found in:" << folderPath;
         return false;
     }
 
-    qDebug() << "No of files: " << fileList.size();
-    vtkNew<vtkStringArray> fileNames;
-    for (const QFileInfo &fileInfo : fileList) {
-        fileNames->InsertNextValue(fileInfo.absoluteFilePath().toUtf8().constData());
+    // vtkDICOMDirectory moves a file whose SOPInstanceUID is already in the
+    // series into a series of its own, to keep duplicate copies apart. The
+    // Seema_Seg exports (Mandible, Maxilla and the two masks) give every slice
+    // the same SOPInstanceUID, so each slice comes back as a one-file series -
+    // 259 of them, all with the same SeriesInstanceUID. Join one-file series
+    // of the same study and series back together; vtkDICOMReader sorts the
+    // slices by position, so the order they are joined in does not matter.
+    // A split-off series of several files is a real second copy and stays
+    // apart.
+    struct Candidate {
+        vtkSmartPointer<vtkStringArray> files = vtkSmartPointer<vtkStringArray>::New();
+        qint64 bytes = 0;
+        int parts = 0;   // vtkDICOMDirectory series joined into this one
+    };
+    std::vector<Candidate> candidates;
+    std::map<std::string, int> oneFileSeries;   // study|series|number -> candidate
+    for (int i = 0; i < numSeries; ++i) {
+        vtkStringArray *files = finder->GetFileNamesForSeries(i);
+        const int next = static_cast<int>(candidates.size());
+        int c = next;
+        if (files->GetNumberOfValues() == 1) {
+            vtkDICOMMetaData *meta = finder->GetMetaDataForSeries(i);
+            const std::string key = meta->Get(DC::StudyInstanceUID).AsString() + '|' +
+                                    meta->Get(DC::SeriesInstanceUID).AsString() + '|' +
+                                    meta->Get(DC::SeriesNumber).AsString();
+            c = oneFileSeries.emplace(key, next).first->second;
+        }
+        if (c == next) {
+            candidates.emplace_back();
+        }
+        Candidate &cand = candidates[c];
+        for (vtkIdType f = 0; f < files->GetNumberOfValues(); ++f) {
+            cand.files->InsertNextValue(files->GetValue(f));
+            cand.bytes += QFileInfo(QString::fromStdString(files->GetValue(f))).size();
+        }
+        ++cand.parts;
     }
+
+    // The volume is the candidate with the most bytes on disk. A file count
+    // would do here, but would pick three screenshots over a volume stored
+    // as one multi-frame file.
+    const int numCandidates = static_cast<int>(candidates.size());
+    int volume = 0;
+    for (int c = 0; c < numCandidates; ++c) {
+        const Candidate &cand = candidates[c];
+        qDebug().noquote() << "DICOM series" << c << ":" << cand.files->GetNumberOfValues()
+                           << "files," << cand.bytes / 1024 << "KB"
+                           << (cand.parts > 1
+                                   ? QString("- joined from %1 one-file series").arg(cand.parts)
+                                   : QString());
+        if (cand.bytes > candidates[volume].bytes) {
+            volume = c;
+        }
+    }
+
+    vtkStringArray *fileNames = candidates[volume].files;
+    qDebug() << "Reading DICOM series" << volume << "of" << numCandidates << "-"
+             << fileNames->GetNumberOfValues() << "files";
 
     // Fresh reader every call.
     vtkNew<vtkDICOMReader> reader;
@@ -192,7 +254,8 @@ bool DataLoader::loadDicom(const QString &folderPath)
 
     vtkImageData *raw = reader->GetOutput();
     if (raw == nullptr || raw->GetNumberOfPoints() == 0) {
-        qWarning() << "DICOM read produced no points:" << folderPath;
+        qWarning() << "DICOM read produced no points:" << folderPath << "-"
+                   << vtkErrorCode::GetStringFromErrorCode(reader->GetErrorCode());
         return false;   // previous good volume left untouched
     }
 

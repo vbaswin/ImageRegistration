@@ -1260,6 +1260,43 @@ double signedVolume(const Mesh& m) {
     return v / 6.0;
 }
 
+// Area share of the rough (tooth) faces that face away from occlusal-up, among
+// those facing clearly up or down. One arch: its crowns face up. Both arches in
+// occlusion: the other arch's crowns face down.
+double downFacingRoughShare(const Mesh& m, const std::vector<Vec3>& fnOriented, const std::vector<double>& fa,
+                            const std::vector<double>& rough, const std::vector<char>& flatFace,
+                            const Vec3& up, double roughQuantile) {
+    std::vector<double> faceRough(m.tri.size(), 0.0);
+    std::vector<double> values;
+    values.reserve(m.tri.size());
+    for (size_t f = 0; f < m.tri.size(); ++f) {
+        if (flatFace[f] != 0) {
+            continue;
+        }
+        const auto& t = m.tri[f];
+        faceRough[f] = (rough[static_cast<size_t>(t[0])] + rough[static_cast<size_t>(t[1])] +
+                        rough[static_cast<size_t>(t[2])]) / 3.0;
+        values.push_back(faceRough[f]);
+    }
+    if (values.empty()) {
+        return 0.0;
+    }
+    const double threshold = quantile(values, roughQuantile);
+    double upArea = 0.0, downArea = 0.0;
+    for (size_t f = 0; f < m.tri.size(); ++f) {
+        if (flatFace[f] != 0 || faceRough[f] < threshold) {
+            continue;
+        }
+        const double d = fnOriented[f].dot(up);
+        if (d > 0.5) {
+            upArea += fa[f];
+        } else if (d < -0.5) {
+            downArea += fa[f];
+        }
+    }
+    return upArea + downArea > 0.0 ? downArea / (upArea + downArea) : 0.0;
+}
+
 }  // namespace
 
 StlCrownSegmenter::Result StlCrownSegmenter::run(vtkPolyData* stl, const Params& requested,
@@ -1352,6 +1389,8 @@ StlCrownSegmenter::Result StlCrownSegmenter::run(vtkPolyData* stl, const Params&
     res.occlusalUpWorld[0] = up.x();
     res.occlusalUpWorld[1] = up.y();
     res.occlusalUpWorld[2] = up.z();
+    res.downFacingShare = downFacingRoughShare(m, oriented(reversed), fa, rough, flatFace, up, params.roughQuantile);
+    res.bothArches = lev.valid && res.downFacingShare > params.bothArchesMaxDownShare;
 
     std::ostringstream head;
     head << std::fixed << std::setprecision(1);
@@ -1368,6 +1407,10 @@ StlCrownSegmenter::Result StlCrownSegmenter::run(vtkPolyData* stl, const Params&
         if (edgeOffset > 0.0) {
             head << " [ABOVE - check up/down]";
         }
+    }
+    if (res.bothArches) {
+        head << ", " << std::setprecision(0) << 100.0 * res.downFacingShare
+             << "% of the tooth surface faces down [BOTH ARCHES?]" << std::setprecision(1);
     }
     if (dropped > 0) {
         head << ", " << dropped << " junk piece(s) dropped";

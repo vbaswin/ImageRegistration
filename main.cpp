@@ -1,15 +1,16 @@
 #include "mainwindow.h"
 
 #include <QApplication>
+#include <QCoreApplication>
 #include <QDebug>
 #include <QFile>
 #include <QSurfaceFormat>
 #include <QVTKOpenGLNativeWidget.h>
 
-#include <pcl/point_cloud.h>
-#include <pcl/point_types.h>
-
 #include <vtkAutoInit.h>
+
+#include "benchrunner.h"
+
 VTK_MODULE_INIT(vtkRenderingOpenGL2);
 VTK_MODULE_INIT(vtkInteractionStyle);
 VTK_MODULE_INIT(vtkRenderingFreeType);
@@ -17,13 +18,19 @@ VTK_MODULE_INIT(vtkRenderingVolumeOpenGL2);
 
 int main(int argc, char *argv[])
 {
-    // Essential for vtkGPUVolumeRayCastMapper when using QVTKOpenGLNativeWidget:
-    // 1. Disable Multi-Sampling (MSAA) which interferes with VTK's offscreen volume rendering passes.
+    // Headless batch mode for the plan's bench (no window, no OpenGL).
+    for (int i = 1; i < argc; ++i) {
+        if (QString::fromLocal8Bit(argv[i]) == "--bench") {
+            QCoreApplication app(argc, argv);
+            return runBench(app.arguments());
+        }
+    }
+
+    // vtkGPUVolumeRayCastMapper with QVTKOpenGLNativeWidget needs MSAA off and
+    // shared OpenGL contexts.
     QSurfaceFormat format = QVTKOpenGLNativeWidget::defaultFormat();
     format.setSamples(0);
     QSurfaceFormat::setDefaultFormat(format);
-
-    // 2. Share OpenGL contexts across the application to ensure VTK shaders and textures load properly.
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
 
     QApplication a(argc, argv);
@@ -37,13 +44,7 @@ int main(int argc, char *argv[])
     }
 
     std::shared_ptr<DataLoader> dl = std::make_shared<DataLoader>();
-    std::shared_ptr<RegisterViewModel> regVM =
-        std::make_shared<RegisterViewModel>(dl);
-
-    // pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>);
-    // cloud->push_back(pcl::PointXYZ(1.0f, 2.0f, 3.0f));
-
-    // qDebug() << "Pcl cloud size: " << cloud->size();
+    std::shared_ptr<RegisterViewModel> regVM = std::make_shared<RegisterViewModel>(dl);
 
     MainWindow w(regVM);
     w.show();

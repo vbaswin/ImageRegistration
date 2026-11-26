@@ -1,35 +1,226 @@
 #include "dataloader.h"
 
-#include <vtkBox.h>
-#include <vtkCellData.h>
-#include <vtkClipPolyData.h>
-#include <vtkColorTransferFunction.h>
+#include <vtkDICOMCTRectifier.h>
+#include <vtkDICOMDirectory.h>
+#include <vtkDICOMItem.h>
 #include <vtkDICOMMetaData.h>
+#include <vtkDICOMReader.h>
+#include <vtkDICOMValue.h>
 #include <vtkErrorCode.h>
-#include <vtkFloatArray.h>
-#include <vtkMath.h>
-#include <vtkPlane.h>
-#include <vtkPolyDataConnectivityFilter.h>
-#include <vtkPolyDataNormals.h>
-#include <vtkSTLWriter.h>
+#include <vtkIntArray.h>
+#include <vtkMatrix3x3.h>
+#include <vtkNew.h>
 #include <vtkStringArray.h>
-#include <vtkTransform.h>
-#include <vtkTransformPolyDataFilter.h>
-#include <vtkTriangle.h>
-#include <vtkTriangleFilter.h>
 
-#include <map>
-#include <string>
-#include <vector>
-
-#include <Eigen/Dense>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+#include <string>
+#include <vector>
+
 #include "registration/vtkimagesurfaceextractor.h"
 #include "vtkSmartPointer.h"
+
+namespace {
+
+using Vec = std::array<double, 3>;
+
+Vec sub(const Vec &a, const Vec &b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+Vec add(const Vec &a, const Vec &b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
+Vec mul(double s, const Vec &a) { return {s * a[0], s * a[1], s * a[2]}; }
+double dot(const Vec &a, const Vec &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+double len(const Vec &a) { return std::sqrt(dot(a, a)); }
+Vec cross(const Vec &a, const Vec &b)
+{
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+Vec unit(const Vec &a)
+{
+    const double n = len(a);
+    return n > 0 ? mul(1.0 / n, a) : a;
+}
+
+// index -> data (VTK physical) frame of an image: origin + direction * (index * spacing).
+void indexToData(vtkImageData *img, vtkMatrix4x4 *out)
+{
+    double sp[3], o[3];
+    img->GetSpacing(sp);
+    img->GetOrigin(o);
+    vtkMatrix3x3 *d = img->GetDirectionMatrix();
+    out->Identity();
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            out->SetElement(r, c, (d ? d->GetElement(r, c) : (r == c ? 1.0 : 0.0)) * sp[c]);
+        }
+        out->SetElement(r, 3, o[r]);
+    }
+}
+
+// Columns of the 3x3 part orthogonal to within ~0.1 degree.
+bool orthogonalColumns(vtkMatrix4x4 *m)
+{
+    Vec c[3];
+    for (int a = 0; a < 3; ++a) {
+        c[a] = {m->GetElement(0, a), m->GetElement(1, a), m->GetElement(2, a)};
+        if (len(c[a]) <= 0) {
+            return false;
+        }
+    }
+    for (int a = 0; a < 3; ++a) {
+        for (int b = a + 1; b < 3; ++b) {
+            if (std::fabs(dot(c[a], c[b])) / (len(c[a]) * len(c[b])) > 2e-3) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+struct Geometry {
+    vtkSmartPointer<vtkMatrix4x4> indexToLps = vtkSmartPointer<vtkMatrix4x4>::New();
+    // data -> LPS, possibly sheared (gantry tilt), for vtkDICOMCTRectifier
+    vtkSmartPointer<vtkMatrix4x4> dataToLps = vtkSmartPointer<vtkMatrix4x4>::New();
+    bool tilted = false;
+    double tiltDeg = 0.0;
+    QString report;
+};
+
+// Index -> LPS from every slice's ImagePositionPatient (the reader's slice
+// order and row order taken into account), checked against the reader's own
+// patient matrix. Falls back to the reader's matrix for files without
+// per-file positions (enhanced multi-frame).
+bool computeGeometry(vtkDICOMReader *reader, vtkImageData *img, Geometry &g, QString *error)
+{
+    int dims[3];
+    img->GetDimensions(dims);
+    double sp[3];
+    img->GetSpacing(sp);
+    vtkNew<vtkMatrix4x4> i2d;
+    indexToData(img, i2d);
+
+    vtkDICOMMetaData *meta = reader->GetMetaData();
+    vtkIntArray *fileIndex = reader->GetFileIndexArray();
+    const bool bottomUp = reader->GetMemoryRowOrder() == vtkDICOMReader::BottomUp;
+
+    bool perSlice = meta != nullptr && fileIndex != nullptr && fileIndex->GetNumberOfTuples() == dims[2] &&
+                    meta->GetNumberOfInstances() >= dims[2];
+    std::vector<Vec> ipp(static_cast<size_t>(dims[2]));
+    Vec rowDir{}, colDir{};
+    int rows = dims[1];
+    if (perSlice) {
+        for (int k = 0; k < dims[2] && perSlice; ++k) {
+            const int f = static_cast<int>(fileIndex->GetComponent(k, 0));
+            const vtkDICOMValue &v = meta->Get(f, DC::ImagePositionPatient);
+            if (!v.IsValid() || v.GetNumberOfValues() != 3) {
+                perSlice = false;
+                break;
+            }
+            ipp[static_cast<size_t>(k)] = {v.GetDouble(0), v.GetDouble(1), v.GetDouble(2)};
+        }
+        const int f0 = static_cast<int>(fileIndex->GetComponent(0, 0));
+        const vtkDICOMValue &iop = meta->Get(f0, DC::ImageOrientationPatient);
+        if (perSlice && iop.IsValid() && iop.GetNumberOfValues() == 6) {
+            rowDir = unit({iop.GetDouble(0), iop.GetDouble(1), iop.GetDouble(2)});
+            colDir = unit({iop.GetDouble(3), iop.GetDouble(4), iop.GetDouble(5)});
+            const vtkDICOMValue &r = meta->Get(f0, DC::Rows);
+            if (r.IsValid()) {
+                rows = r.AsInt();
+            }
+        } else {
+            perSlice = false;
+        }
+    }
+
+    vtkMatrix4x4 *pm = reader->GetPatientMatrix();
+    vtkNew<vtkMatrix4x4> fromReader;
+    if (pm) {
+        vtkMatrix4x4::Multiply4x4(pm, i2d, fromReader);
+    }
+
+    if (!perSlice) {
+        if (!pm) {
+            *error = "The series has no patient position information.";
+            return false;
+        }
+        g.indexToLps->DeepCopy(fromReader);
+        g.dataToLps->DeepCopy(pm);
+        g.tilted = !orthogonalColumns(fromReader);
+        g.report = "geometry from the reader's patient matrix (no per-slice positions to check)";
+        return true;
+    }
+    if (rows != dims[1] || dims[2] < 2) {
+        *error = "The series' row count or slice count does not match the image.";
+        return false;
+    }
+
+    const Vec a = mul(sp[0], rowDir);
+    const Vec b = mul((bottomUp ? -1.0 : 1.0) * sp[1], colDir);
+    const Vec origin = bottomUp ? add(ipp[0], mul((rows - 1) * sp[1], colDir)) : ipp[0];
+    const Vec c = mul(1.0 / (dims[2] - 1), sub(ipp[static_cast<size_t>(dims[2] - 1)], ipp[0]));
+    double worst = 0.0;
+    for (int k = 0; k < dims[2]; ++k) {
+        worst = std::max(worst, len(sub(ipp[static_cast<size_t>(k)], add(ipp[0], mul(k, c)))));
+    }
+    if (worst > std::max(0.05, 0.05 * len(c))) {
+        *error = QString("The slices are not evenly spaced (a slice is %1 mm off). Load a complete series.")
+                     .arg(worst, 0, 'f', 2);
+        return false;
+    }
+    const Vec n = unit(cross(rowDir, colDir));
+    const double cosTilt = std::fabs(dot(c, n)) / len(c);
+    g.tiltDeg = std::acos(std::min(1.0, cosTilt)) * 180.0 / 3.14159265358979323846;
+    g.tilted = g.tiltDeg > 0.05;
+    // The reader's slice spacing is either the step or its perpendicular part.
+    if (std::fabs(len(c) - sp[2]) > 0.02 * sp[2] && std::fabs(len(c) * cosTilt - sp[2]) > 0.02 * sp[2]) {
+        *error = "The slice positions do not match the reader's slice spacing.";
+        return false;
+    }
+    g.indexToLps->Identity();
+    for (int r = 0; r < 3; ++r) {
+        g.indexToLps->SetElement(r, 0, a[static_cast<size_t>(r)]);
+        g.indexToLps->SetElement(r, 1, b[static_cast<size_t>(r)]);
+        g.indexToLps->SetElement(r, 2, c[static_cast<size_t>(r)]);
+        g.indexToLps->SetElement(r, 3, origin[static_cast<size_t>(r)]);
+    }
+    // data -> LPS = indexToLps * dataToIndex.
+    vtkNew<vtkMatrix4x4> d2i;
+    vtkMatrix4x4::Invert(i2d, d2i);
+    vtkMatrix4x4::Multiply4x4(g.indexToLps, d2i, g.dataToLps);
+
+    // Cross-check with the reader's patient matrix at the volume corners.
+    double maxDiff = 0.0;
+    if (pm) {
+        for (int corner = 0; corner < 8; ++corner) {
+            const double idx[4] = {(corner & 1) ? dims[0] - 1.0 : 0.0, (corner & 2) ? dims[1] - 1.0 : 0.0,
+                                   (corner & 4) ? dims[2] - 1.0 : 0.0, 1.0};
+            double p1[4], p2[4];
+            g.indexToLps->MultiplyPoint(idx, p1);
+            fromReader->MultiplyPoint(idx, p2);
+            maxDiff = std::max(maxDiff, std::sqrt((p1[0] - p2[0]) * (p1[0] - p2[0]) + (p1[1] - p2[1]) * (p1[1] - p2[1]) +
+                                                  (p1[2] - p2[2]) * (p1[2] - p2[2])));
+        }
+    }
+    g.report = QString("geometry from %1 slice positions (%2 rows, worst slice %3 mm off, tilt %4 deg, "
+                       "reader matrix differs by %5 mm)")
+                   .arg(dims[2])
+                   .arg(bottomUp ? "bottom-up" : "top-down")
+                   .arg(worst, 0, 'f', 3)
+                   .arg(g.tiltDeg, 0, 'f', 2)
+                   .arg(maxDiff, 0, 'f', 2);
+    if (maxDiff > 0.5) {
+        qWarning().noquote() << "DICOM geometry: the reader's patient matrix disagrees with the slice positions by"
+                             << maxDiff << "mm; the slice positions are used.";
+    }
+    return true;
+}
+
+}  // namespace
 
 DataLoader::DataLoader(QObject *parent)
     : QObject{parent}
@@ -37,6 +228,7 @@ DataLoader::DataLoader(QObject *parent)
     m_opacityPiecewiseFunction = vtkSmartPointer<vtkPiecewiseFunction>::New();
     m_colorTransferFunction = vtkSmartPointer<vtkColorTransferFunction>::New();
     m_gradientOpacityFunction = vtkSmartPointer<vtkPiecewiseFunction>::New();
+    m_indexToLps = vtkSmartPointer<vtkMatrix4x4>::New();
 
     m_prop = vtkSmartPointer<vtkVolumeProperty>::New();
     m_isoProp = vtkSmartPointer<vtkProperty>::New();
@@ -44,16 +236,14 @@ DataLoader::DataLoader(QObject *parent)
     m_prop->ShadeOn();
     m_prop->SetInterpolationTypeToLinear();
 
-    // Specular 0.45 at power 70 turns per-voxel noise into glitter - it is the
-    // second big contributor to the rugged look. CBCT wants a matte surface,
-    // with the lost contrast made up in ambient.
+    // CBCT wants a matte surface, with the lost contrast made up in ambient.
     m_prop->SetAmbient(0.25);
     m_prop->SetDiffuse(0.75);
     m_prop->SetSpecular(0.12);
     m_prop->SetSpecularPower(15.0);
 
-    // Opacity is defined per unit distance, so pinning it to the voxel size
-    // keeps the accumulated opacity independent of the ray step above.
+    // Opacity is per unit distance; pinning it to the voxel size keeps the
+    // accumulated opacity independent of the ray step.
     m_prop->SetScalarOpacityUnitDistance(0.43);
 
     m_isoProp->SetOpacity(1.0);
@@ -63,8 +253,6 @@ DataLoader::DataLoader(QObject *parent)
     m_isoProp->SetSpecularPower(35.0);
     m_isoProp->SetInterpolationToPhong();
 
-    // No dataset is loaded at construction any more — the user picks STL and
-    // DICOM at runtime via the Load buttons.
     setupTransferFunctions();
 }
 struct TransferPoint
@@ -92,22 +280,6 @@ void DataLoader::setupTransferFunctions()
     m_opacityPiecewiseFunction->RemoveAllPoints();
     m_colorTransferFunction->RemoveAllPoints();
 
-    qDebug() << "Transfer function range shift:" << m_rangeShift;
-
-    // --- DIAGNOSTIC MAPPING (BROAD RANGE) ---
-    // If data is negative (-1000) or a mask (255), we make sure it forces visibility.
-    // 0 or -1000 is still invisible (bg), but everything else shows up.
-    // m_opacityPiecewiseFunction->AddPoint(-1500, 0.0); // True Air
-    // m_opacityPiecewiseFunction->AddPoint(0, 0.0);     // Background/Water
-    // m_opacityPiecewiseFunction->AddPoint(150, 0.8);   // Tissue / Mask Value Start
-    // m_opacityPiecewiseFunction->AddPoint(1000, 0.9);  // Bone
-    // m_opacityPiecewiseFunction->AddPoint(3000, 1.0);  // Metal
-    // m_colorTransferFunction->AddRGBPoint(-1500, 0.0, 0.0, 0.0);
-    // m_colorTransferFunction->AddRGBPoint(0, 0.0, 0.0, 0.0);
-    // m_colorTransferFunction->AddRGBPoint(150, 0.85, 0.55, 0.55);  // Flesh tone
-    // m_colorTransferFunction->AddRGBPoint(1000, 0.95, 0.85, 0.75); // Bone
-    // m_colorTransferFunction->AddRGBPoint(3000, 1.0, 1.0, 1.0);    // Metal
-
     for (const auto &point : preset) {
         const double shiftedHU = point.hu + m_rangeShift;
 
@@ -120,20 +292,16 @@ void DataLoader::setupTransferFunctions()
 
     m_prop->SetScalarOpacity(m_opacityPiecewiseFunction);
     m_prop->SetColor(m_colorTransferFunction);
-
-    // isoSurface properties
-    // m_isoProp->SetColor(255.0 / 255.0, 255.0 / 255.0, 255.0 / 255.0);
     m_isoProp->SetColor(1.0, 0.0, 0.0);
 
-    // CBCT noise sits in low-gradient regions; genuine surfaces have a high
-    // gradient. Fading out the former is the single biggest win against the
-    // speckle, and unlike smoothing it costs no memory and blurs no edges.
+    // Fading out low-gradient regions removes CBCT speckle without blurring edges.
     m_gradientOpacityFunction->RemoveAllPoints();
     m_gradientOpacityFunction->AddPoint(0.0, 0.0);
     m_gradientOpacityFunction->AddPoint(40.0, 0.35);
     m_gradientOpacityFunction->AddPoint(150.0, 1.0);
     m_prop->SetGradientOpacity(m_gradientOpacityFunction);
 }
+
 bool DataLoader::loadStl(const QString &filePath)
 {
     if (filePath.isEmpty() || !QFile::exists(filePath)) {
@@ -141,7 +309,6 @@ bool DataLoader::loadStl(const QString &filePath)
         return false;
     }
 
-    // Fresh reader every call: no state carried over from a previous load.
     vtkNew<vtkSTLReader> reader;
     reader->SetFileName(filePath.toUtf8().constData());
     reader->Update();
@@ -149,11 +316,9 @@ bool DataLoader::loadStl(const QString &filePath)
     vtkPolyData *out = reader->GetOutput();
     if (out == nullptr || out->GetNumberOfPoints() == 0) {
         qWarning() << "STL load produced no points:" << filePath;
-        return false;   // previous good m_stlData is left untouched
+        return false;
     }
 
-    // DeepCopy detaches our data from the reader's internal output object,
-    // which dies when `reader` goes out of scope.
     vtkSmartPointer<vtkPolyData> fresh = vtkSmartPointer<vtkPolyData>::New();
     fresh->DeepCopy(out);
     m_stlData = fresh;
@@ -162,137 +327,172 @@ bool DataLoader::loadStl(const QString &filePath)
     return true;
 }
 
-bool DataLoader::loadDicom(const QString &folderPath)
+QVector<DicomSeriesInfo> DataLoader::scanDicomFolder(const QString &folderPath, QString *error) const
 {
-    QDir dir(folderPath);
-    if (!dir.exists()) {
-        qWarning() << "DICOM folder does not exist:" << folderPath;
-        return false;
+    QVector<DicomSeriesInfo> out;
+    if (!QDir(folderPath).exists()) {
+        if (error) {
+            *error = "The folder does not exist.";
+        }
+        return out;
     }
-
-    // An export folder can hold more than the volume - HDXWILL CDs put 256x256
+    // vtkDICOMDirectory sorts the folder into series, skips non-DICOM files
+    // (a temp_seg_5class.nii.gz left beside the slices) and follows a DICOMDIR.
+    // An export folder can hold more than the volume: HDXWILL CDs put 256x256
     // RGB screenshots, each a series of its own, beside the CT slices.
-    // vtkDICOMReader rejects a file list whose images differ in size or pixel
-    // format ("Inconsistent pixel info") and hands back an empty volume, so
-    // sort the folder into series and read only the volume. vtkDICOMDirectory
-    // also skips non-DICOM files (a temp_seg_5class.nii.gz left in the folder)
-    // and follows a DICOMDIR when the folder has one.
-    vtkNew<vtkDICOMDirectory> finder;
-    finder->SetDirectoryName(folderPath.toUtf8().constData());
-    finder->RequirePixelDataOn();
-    finder->Update();
-
-    const int numSeries = finder->GetNumberOfSeries();
-    if (numSeries == 0) {
-        qWarning() << "No DICOM images found in:" << folderPath;
-        return false;
-    }
+    vtkNew<vtkDICOMDirectory> dir;
+    dir->SetDirectoryName(QDir::toNativeSeparators(folderPath).toUtf8().constData());
+    dir->SetScanDepth(2);
+    dir->RequirePixelDataOn();
+    dir->Update();
 
     // vtkDICOMDirectory moves a file whose SOPInstanceUID is already in the
     // series into a series of its own, to keep duplicate copies apart. The
     // Seema_Seg exports (Mandible, Maxilla and the two masks) give every slice
     // the same SOPInstanceUID, so each slice comes back as a one-file series -
-    // 259 of them, all with the same SeriesInstanceUID. Join one-file series
-    // of the same study and series back together; vtkDICOMReader sorts the
-    // slices by position, so the order they are joined in does not matter.
-    // A split-off series of several files is a real second copy and stays
-    // apart.
-    struct Candidate {
-        vtkSmartPointer<vtkStringArray> files = vtkSmartPointer<vtkStringArray>::New();
-        qint64 bytes = 0;
-        int parts = 0;   // vtkDICOMDirectory series joined into this one
+    // 259 of them, all with the same SeriesInstanceUID. One-file series of the
+    // same study, series and number are joined back together; vtkDICOMReader
+    // sorts the slices by position. A split-off series of several files is a
+    // real second copy and stays apart.
+    struct Text {
+        QString name, modality, number, desc;
     };
-    std::vector<Candidate> candidates;
-    std::map<std::string, int> oneFileSeries;   // study|series|number -> candidate
-    for (int i = 0; i < numSeries; ++i) {
-        vtkStringArray *files = finder->GetFileNamesForSeries(i);
-        const int next = static_cast<int>(candidates.size());
-        int c = next;
-        if (files->GetNumberOfValues() == 1) {
-            vtkDICOMMetaData *meta = finder->GetMetaDataForSeries(i);
-            const std::string key = meta->Get(DC::StudyInstanceUID).AsString() + '|' +
-                                    meta->Get(DC::SeriesInstanceUID).AsString() + '|' +
-                                    meta->Get(DC::SeriesNumber).AsString();
-            c = oneFileSeries.emplace(key, next).first->second;
+    std::vector<Text> text;
+    std::map<std::string, int> oneFileSeries;  // study|series|number -> entry
+    for (int study = 0; study < dir->GetNumberOfStudies(); ++study) {
+        const vtkDICOMItem &patient = dir->GetPatientRecordForStudy(study);
+        const QString name = QString::fromStdString(patient.Get(DC::PatientName).AsUTF8String());
+        for (int s = dir->GetFirstSeriesForStudy(study); s <= dir->GetLastSeriesForStudy(study); ++s) {
+            vtkStringArray *files = dir->GetFileNamesForSeries(s);
+            if (files == nullptr || files->GetNumberOfValues() == 0) {
+                continue;
+            }
+            const vtkDICOMItem &rec = dir->GetSeriesRecord(s);
+            int entry = -1;
+            std::string key;
+            if (files->GetNumberOfValues() == 1) {
+                vtkDICOMMetaData *meta = dir->GetMetaDataForSeries(s);
+                if (meta != nullptr) {
+                    key = meta->Get(DC::StudyInstanceUID).AsString() + '|' +
+                          meta->Get(DC::SeriesInstanceUID).AsString() + '|' +
+                          meta->Get(DC::SeriesNumber).AsString();
+                    auto it = oneFileSeries.find(key);
+                    if (it != oneFileSeries.end()) {
+                        entry = it->second;
+                    }
+                }
+            }
+            if (entry < 0) {
+                DicomSeriesInfo info;
+                info.uid = QString::fromStdString(rec.Get(DC::SeriesInstanceUID).AsString());
+                out.push_back(info);
+                text.push_back({name, QString::fromStdString(rec.Get(DC::Modality).AsString()).trimmed(),
+                                QString::fromStdString(rec.Get(DC::SeriesNumber).AsString()).trimmed(),
+                                QString::fromStdString(rec.Get(DC::SeriesDescription).AsUTF8String()).trimmed()});
+                entry = static_cast<int>(out.size()) - 1;
+                if (!key.empty()) {
+                    oneFileSeries[key] = entry;
+                }
+            }
+            DicomSeriesInfo &info = out[entry];
+            for (vtkIdType f = 0; f < files->GetNumberOfValues(); ++f) {
+                const QString path = QString::fromUtf8(files->GetValue(f).c_str());
+                info.files << path;
+                info.bytes += QFileInfo(path).size();
+            }
+            info.instances = static_cast<int>(info.files.size());
+            ++info.parts;
         }
-        if (c == next) {
-            candidates.emplace_back();
-        }
-        Candidate &cand = candidates[c];
-        for (vtkIdType f = 0; f < files->GetNumberOfValues(); ++f) {
-            cand.files->InsertNextValue(files->GetValue(f));
-            cand.bytes += QFileInfo(QString::fromStdString(files->GetValue(f))).size();
-        }
-        ++cand.parts;
     }
-
-    // The volume is the candidate with the most bytes on disk. A file count
-    // would do here, but would pick three screenshots over a volume stored
-    // as one multi-frame file.
-    const int numCandidates = static_cast<int>(candidates.size());
-    int volume = 0;
-    for (int c = 0; c < numCandidates; ++c) {
-        const Candidate &cand = candidates[c];
-        qDebug().noquote() << "DICOM series" << c << ":" << cand.files->GetNumberOfValues()
-                           << "files," << cand.bytes / 1024 << "KB"
-                           << (cand.parts > 1
-                                   ? QString("- joined from %1 one-file series").arg(cand.parts)
-                                   : QString());
-        if (cand.bytes > candidates[volume].bytes) {
-            volume = c;
-        }
+    for (int e = 0; e < out.size(); ++e) {
+        DicomSeriesInfo &info = out[e];
+        const Text &t = text[static_cast<size_t>(e)];
+        const QString folder = QFileInfo(info.files.first()).dir().dirName();
+        const QString joined = info.parts > 1 ? QString(" (joined from %1 one-file series)").arg(info.parts) : QString();
+        // One arg() call, so '%' in a description is never substituted.
+        info.label = QString("%1 | %2 #%3 %4 | %5 files, %6 MB%7 | %8")
+                         .arg(t.name.isEmpty() ? QString("?") : t.name, t.modality.isEmpty() ? QString("?") : t.modality,
+                              t.number, t.desc.isEmpty() ? QString("(no description)") : t.desc,
+                              QString::number(info.instances), QString::number(info.bytes / (1024.0 * 1024.0), 'f', 1),
+                              joined, folder);
+        qDebug().noquote() << "DICOM series" << e << ":" << info.label;
     }
+    if (out.isEmpty() && error) {
+        *error = "No DICOM image series was found in the folder or its subfolders.";
+    }
+    return out;
+}
 
-    vtkStringArray *fileNames = candidates[volume].files;
-    qDebug() << "Reading DICOM series" << volume << "of" << numCandidates << "-"
-             << fileNames->GetNumberOfValues() << "files";
-
-    // Fresh reader every call.
+bool DataLoader::loadDicomSeries(const DicomSeriesInfo &series, QString *error)
+{
+    auto failWith = [error](const QString &text) {
+        if (error) {
+            *error = text;
+        }
+        qWarning().noquote() << "DICOM load failed:" << text;
+        return false;
+    };
+    if (series.files.isEmpty()) {
+        return failWith("The series has no files.");
+    }
+    vtkNew<vtkStringArray> fileNames;
+    for (const QString &f : series.files) {
+        fileNames->InsertNextValue(QDir::toNativeSeparators(f).toUtf8().constData());
+    }
     vtkNew<vtkDICOMReader> reader;
     reader->SetFileNames(fileNames);
     reader->Update();
 
     vtkImageData *raw = reader->GetOutput();
     if (raw == nullptr || raw->GetNumberOfPoints() == 0) {
-        qWarning() << "DICOM read produced no points:" << folderPath << "-"
-                   << vtkErrorCode::GetStringFromErrorCode(reader->GetErrorCode());
-        return false;   // previous good volume left untouched
+        return failWith(QString("The series could not be read (%1).")
+                            .arg(vtkErrorCode::GetStringFromErrorCode(reader->GetErrorCode())));
     }
-
-    // MANDATORY 3D Validation for vtkFlyingEdges3D — check BEFORE using the data.
     int dims[3];
     raw->GetDimensions(dims);
-    qDebug() << "DICOM Grid Dimensions: X=" << dims[0] << " Y=" << dims[1] << " Z=" << dims[2];
     if (dims[2] <= 1) {
-        qWarning() << "CRITICAL: vtkFlyingEdges3D requires a 3D volume, but received 2D data (Z <= 1). "
-                   << "Check if multiple DICOM slices exist in the folder.";
-        return false;
+        return failWith("The series holds a single slice, not a volume.");
+    }
+    if (raw->GetNumberOfScalarComponents() != 1) {
+        return failWith("The series is not a greyscale volume.");
     }
 
-    // The 1800-6000 threshold that used to live here fed m_dicomData, which no
-    // consumer reads: the right-hand view renders m_dicomDataNoFilter and
-    // registration takes it too. Building a second 233 MB copy to threshold it
-    // at a number that does not generalise bought nothing.
-    vtkSmartPointer<vtkImageData> freshRaw = vtkSmartPointer<vtkImageData>::New();
-    freshRaw->DeepCopy(raw);
+    Geometry geo;
+    QString err;
+    if (!computeGeometry(reader, raw, geo, &err)) {
+        return failWith(err);
+    }
 
-    // Commit only after everything succeeded - a failed load never corrupts state.
-    m_dicomDataNoFilter = freshRaw;
-    m_dicomData = freshRaw;
+    vtkSmartPointer<vtkImageData> image = vtkSmartPointer<vtkImageData>::New();
+    vtkSmartPointer<vtkMatrix4x4> i2l = geo.indexToLps;
+    if (geo.tilted) {
+        // Gantry tilt: resample onto slices perpendicular to the stack.
+        vtkNew<vtkDICOMCTRectifier> rect;
+        rect->SetVolumeMatrix(geo.dataToLps);
+        rect->SetInputData(raw);
+        rect->Update();
+        vtkImageData *rectified = rect->GetOutput();
+        if (rectified == nullptr || rectified->GetNumberOfPoints() == 0) {
+            return failWith("The gantry-tilted series could not be rectified.");
+        }
+        image->DeepCopy(rectified);
+        vtkNew<vtkMatrix4x4> i2d;
+        indexToData(image, i2d);
+        i2l = vtkSmartPointer<vtkMatrix4x4>::New();
+        vtkMatrix4x4::Multiply4x4(rect->GetRectifiedMatrix(), i2d, i2l);
+        geo.report += QString("; gantry tilt of %1 deg rectified").arg(geo.tiltDeg, 0, 'f', 2);
+    } else {
+        image->DeepCopy(raw);
+    }
+    if (!orthogonalColumns(i2l)) {
+        return failWith("The volume axes are not orthogonal after rectification.");
+    }
 
-    // Stage 0: the CNN already separated teeth from bone; pick that up if the
-    // pipeline left the file behind. Never fatal - a failure just means the
-    // engine falls back to the threshold path.
-    m_toothLabels.reset();
-    std::string labelReport;
-    m_toothLabels = ImageRegistration::ToothLabelVolume::loadFor(
-        folderPath.toStdString(), m_dicomDataNoFilter, &labelReport);
-    m_labelStatus = QString::fromStdString(labelReport);
-    qDebug().noquote() << "Tooth labels:" << m_labelStatus;
-
-    double range[2];
-    m_dicomData->GetScalarRange(range);
-    qDebug() << "Scalar range:" << range[0] << " , " << range[1];
+    m_dicomDataNoFilter = image;
+    m_dicomData = image;
+    m_indexToLps = i2l;
+    m_geometryReport = geo.report;
+    qDebug().noquote() << "DICOM:" << series.label << "|" << m_geometryReport;
 
     emit cbctLoaded();
     return true;
@@ -305,8 +505,7 @@ bool DataLoader::hasStl() const
 
 bool DataLoader::hasDicom() const
 {
-    return m_dicomDataNoFilter != nullptr &&
-           m_dicomDataNoFilter->GetNumberOfPoints() > 0;
+    return m_dicomDataNoFilter != nullptr && m_dicomDataNoFilter->GetNumberOfPoints() > 0;
 }
 
 vtkSmartPointer<vtkPolyData> DataLoader::getStlData()
@@ -327,12 +526,19 @@ vtkSmartPointer<vtkVolumeProperty> DataLoader::getVolProps()
     return m_prop;
 }
 
+vtkSmartPointer<vtkMatrix4x4> DataLoader::indexToLps() const
+{
+    return m_indexToLps;
+}
+
+QString DataLoader::geometryReport() const
+{
+    return m_geometryReport;
+}
+
 void DataLoader::setVolumeRangeShift(double shift)
 {
     m_rangeShift = shift;
-
-    // m_prop keeps pointers to these two functions, so rebuilding the points
-    // in place is enough - the mapper picks up the new modification time.
     setupTransferFunctions();
 }
 
@@ -350,26 +556,12 @@ double DataLoader::suggestVolumeRangeShift() const
     double range[2];
     m_dicomDataNoFilter->GetScalarRange(range);
 
-    // Anything reaching well below zero is already Hounsfield-like and needs
-    // no shift. Testing against -500 rather than -1000 keeps the padding
-    // values CT scanners write outside the FOV (-2048, -3024, ...) from
-    // dragging the preset down into nonsense.
+    // Anything reaching well below zero is Hounsfield-like already.
     if (range[0] < -500.0) {
         return 0.0;
     }
-
-    // Otherwise the series is offset - line the preset's air point up with
-    // the darkest voxel present.
     return range[0] + 1000.0;
 }
-
-bool DataLoader::hasToothLabels() const { return m_toothLabels != nullptr; }
-
-std::shared_ptr<ImageRegistration::ToothLabelVolume> DataLoader::toothLabels() const {
-    return m_toothLabels;
-}
-
-QString DataLoader::labelStatus() const { return m_labelStatus; }
 
 vtkSmartPointer<vtkPolyData> DataLoader::getRawSurfaceData(double contourValue) {
     return ImageRegistration::VtkImageSurfaceExtractor::extractRawSurface(

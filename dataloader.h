@@ -1,10 +1,9 @@
 #pragma once
 #include <vtkColorTransferFunction.h>
-#include <vtkDICOMDirectory.h>
-#include <vtkDICOMReader.h>
-#include <vtkImageGaussianSmooth.h>
 #include <vtkImageData.h>
+#include <vtkImageGaussianSmooth.h>
 #include <vtkImageThreshold.h>
+#include <vtkMatrix4x4.h>
 #include <vtkPiecewiseFunction.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataNormals.h>
@@ -13,10 +12,22 @@
 #include <vtkWindowedSincPolyDataFilter.h>
 
 #include <QObject>
+#include <QString>
+#include <QStringList>
+#include <QVector>
 
 #include "vtkFlyingEdges3D.h"
 #include "vtkSTLReader.h"
-#include "registration/toothlabelvolume.h"
+
+// One image series found under a folder.
+struct DicomSeriesInfo {
+    QString label;      // what the operator sees in the picker
+    QString uid;        // SeriesInstanceUID
+    QStringList files;
+    int instances = 0;
+    qint64 bytes = 0;   // on disk; the volume is normally the largest series
+    int parts = 0;      // vtkDICOMDirectory series joined into this one
+};
 
 class DataLoader : public QObject
 {
@@ -24,32 +35,35 @@ class DataLoader : public QObject
 public:
     explicit DataLoader(QObject *parent = nullptr);
     bool loadStl(const QString &filePath);
-    bool loadDicom(const QString &folderPath);
+
+    // Image series in `folderPath` and its subfolders (two levels). The
+    // operator picks one when there are several; nothing is guessed.
+    QVector<DicomSeriesInfo> scanDicomFolder(const QString &folderPath, QString *error) const;
+
+    // Reads one series, builds the index -> patient (LPS) matrix from the
+    // per-slice positions and checks it, and rectifies gantry tilt.
+    bool loadDicomSeries(const DicomSeriesInfo &series, QString *error);
+
     void setupTransferFunctions();
 
-    // The transfer-function preset below is written in true Hounsfield units,
-    // where air sits at -1000. Plenty of CBCT series come off the reader
-    // offset (air at 0), which would push every voxel past the first opacity
-    // point and render the volume as a solid fog block. The shift slides the
-    // whole preset along the scalar axis to line it back up.
+    // The transfer-function preset is written in Hounsfield units; series
+    // stored with air near 0 need the preset slid along the scalar axis.
     void setVolumeRangeShift(double shift);
     double getVolumeRangeShift() const;
     double suggestVolumeRangeShift() const;
 
     bool hasStl() const;
     bool hasDicom() const;
-    bool hasToothLabels() const;
-
-    // Null until a DICOM folder with a usable temp_seg_5class.nii.gz is loaded.
-    std::shared_ptr<ImageRegistration::ToothLabelVolume> toothLabels() const;
-
-    // Human-readable outcome of the last label-loading attempt.
-    QString labelStatus() const;
 
     vtkSmartPointer<vtkPolyData> getStlData();
     vtkSmartPointer<vtkImageData> getDicomData();
     vtkSmartPointer<vtkImageData> getDicomDataNoFilter();
     vtkSmartPointer<vtkVolumeProperty> getVolProps();
+
+    // Voxel index (i, j, k, 1) -> DICOM patient coordinates (LPS, mm).
+    vtkSmartPointer<vtkMatrix4x4> indexToLps() const;
+    // How the matrix was obtained and checked, for the log.
+    QString geometryReport() const;
 
     vtkSmartPointer<vtkPolyData> getRawSurfaceData(double contourValue);
     vtkSmartPointer<vtkProperty> getSurfaceProps();
@@ -61,13 +75,8 @@ private:
     vtkSmartPointer<vtkPolyData> m_stlData;
     vtkSmartPointer<vtkImageData> m_dicomData;
     vtkSmartPointer<vtkImageData> m_dicomDataNoFilter;
-
-    std::shared_ptr<ImageRegistration::ToothLabelVolume> m_toothLabels;
-    QString m_labelStatus;
-
-    // Readers are now created fresh inside loadStl()/loadDicom() so that no
-    // pipeline state survives between loads and no member aliases a reader's
-    // internal output object.
+    vtkSmartPointer<vtkMatrix4x4> m_indexToLps;
+    QString m_geometryReport;
 
     double m_rangeShift = 0.0;
 
@@ -76,11 +85,5 @@ private:
     vtkSmartPointer<vtkVolumeProperty> m_prop;
     vtkSmartPointer<vtkPiecewiseFunction> m_gradientOpacityFunction;
 
-    // isosurface extraction
-    vtkNew<vtkImageGaussianSmooth> m_surfaceAntiAliasFilter;
-    vtkNew<vtkFlyingEdges3D> m_isoAlgo;
     vtkSmartPointer<vtkProperty> m_isoProp;
-    vtkNew<vtkWindowedSincPolyDataFilter> m_isoFilter;
-    vtkNew<vtkPolyDataNormals> m_normalsCalc;
-    vtkSmartPointer<vtkImageThreshold> m_thresholder;
 };

@@ -1,266 +1,127 @@
-IMAGE REGISTRATION - INTEGRATION GUIDE
+AUTOMATIC STL -> CBCT/CT REGISTRATION - VTPS INTEGRATION GUIDE
+(method: AUTO_REGISTRATION_PLAN.md, "Redesign 2026-11-26"; this file: how to call it)
 
-Registers an intraoral / study-model STL onto a CBCT volume and returns a 4x4
-transform. This describes the registration module only. You supply the STL and
-the CBCT as VTK objects; how you read them is your business.
-
-If you are holding an older copy of this file that says to set
-enamelIsoValue = 1800 and fullJawIsoValue = 400, discard it. Those numbers mean
-different things now and will break Stage 1.
-
+The module registers one dental arch scan (STL) onto a CBCT or CT volume, raw
+or a masked Mandible/Maxilla export:
+    DentalSegmentator (AI) finds the chosen jaw's teeth -> their crown tops ->
+    the scan's own outer surface there (level measured per scan, no fixed HU)
+    -> STL crowns (classical crop) -> FPFH + TEASER++ -> cascaded ICP.
+The AI is fp32 everywhere, so the result is the same on every PC; only the
+time differs (GPU through DirectML when it passes a self-test and is faster,
+else the CPU).
 
 ================================================================================
-1. BUILD
+1. FILES
 ================================================================================
-
-Compile (all under registration/):
-
-    registrationmodel.cpp          the pipeline
-    dentalregistrationengine.cpp   the entry point
-    stlcrownsegmenter.cpp          cuts the STL down to its tooth crowns
-    toothlabelvolume.cpp           reads the CNN segmentation
-    vtkimagesurfaceextractor.cpp   contours the CBCT volume
+Compile (registration/):
+    dentalregistrationengine.cpp   entry point
+    dentalsegmenter.cpp            AI: ONNX Runtime, devices, self-test, tiles
+    cbctvolume.cpp                 volume geometry, HU harmonisation, padding
+    aicrowns.cpp                   AI labels -> crown tops -> CBCT outer surface
+    stlcrownsegmenter.cpp          STL crowns (classical)
+    registrationmodel.cpp          STL crop, FPFH + TEASER++, ICP (Q_OBJECT: moc)
+    volumeops.cpp                  distance transform, components
+    vtkimagesurfaceextractor.cpp, registrationpointevaluator.cpp  (app helpers)
+Headers only: regmath.h, minijson.h, RegistrationTypes.h.
 
 Link:
-
-    VTK 9.5.2    CommonCore, CommonDataModel, CommonTransforms, CommonMath,
-                 FiltersCore, FiltersGeneral, FiltersModeling,
-                 FiltersExtraction, FiltersGeometry, ImagingCore, IOGeometry,
-                 IOPLY, IOLegacy, and IOImage.
-                 IOImage is not optional - vtkNIFTIImageReader lives there and
-                 the label loader will not link without it.
-
-    PCL 1.11.1   pcl_common, pcl_kdtree, pcl_search, pcl_features, pcl_filters,
-                 pcl_registration, pcl_io, pcl_surface, pcl_segmentation,
-                 plus flann_cpp_s, Boost 1.74, Eigen.
-
-    TEASER++     teaser_registration, teaser_features, teaser_io, pmc.
-
-    vtkDICOM is NOT a dependency of this module.
-
-Flags (MSVC) - you will hit all of these:
-
-    CONFIG += c++17
-    QMAKE_CXXFLAGS += /openmp        the pipeline is OpenMP-parallel
-    QMAKE_CXXFLAGS += /bigobj        PCL's templates blow past the default
-                                     object-section limit
-    DEFINES += _HAS_AUTO_PTR_ETC=1   FLANN 1.9.1 uses std::auto_ptr, which
-    DEFINES += pop_t=size_t          /permissive- rejects
-
+    VTK 9.5: CommonCore, CommonDataModel, CommonMath, CommonTransforms,
+             CommonExecutionModel, FiltersCore, FiltersGeneral, IOGeometry,
+             IOLegacy, IOPLY.
+    Qt 6 Core (registrationmodel.cpp logs with qDebug).
+    PCL 1.11.1: common, kdtree, search, features, filters, registration, io,
+             surface, segmentation; with its Boost 1.74, Eigen and FLANN
+             (flann_cpp_s).
+    TEASER++: teaser_registration, teaser_features, teaser_io, pmc.
+    ONNX Runtime 1.24.4 DirectML build: onnxruntime.lib with
+             /DELAYLOAD:onnxruntime.dll and delayimp.lib (the DLL is loaded
+             by full path at run time). Headers: build/native/include.
+    Windows: dxgi.lib, bcrypt.lib, version.lib.
+Defines: _HAS_AUTO_PTR_ETC=1 and pop_t=size_t (FLANN under /permissive-).
+Flags (MSVC): C++17, /openmp, /bigobj, /fp:precise (the default). Keep
+    /fp:fast off: it changes results.
+lib_config.pri in this app has every path.
 
 ================================================================================
-2. RUNTIME REQUIREMENT
+2. RUNTIME FILES (ship next to the exe, or point the settings at them)
 ================================================================================
-
-One extra file: temp_seg_5class.nii.gz, the CNN's 5-class segmentation - the
-one the DICOM export step merges back into bone and discards. Keep it.
-
-It is looked for beside the DICOM folder you name: the PARENT directory first,
-then the folder itself.
-
-    D:/cases/patient01/
-        temp_seg_5class.nii.gz     <-- found here (parent), or
-        dicom/
-            temp_seg_5class.nii.gz <-- here (the folder itself)
-            IM000001.dcm
-
-Without it the registration still runs and still reports success, but drops to
-a much weaker path. See section 6.
-
+    onnxruntime.dll                                      (1.24.4 DirectML build)
+    DirectML.dll                                         (1.15.4)
+    dentalseg\model.json
+    dentalseg\dentalsegmentator_fp32.onnx
+    dentalseg\selftest_input.bin, dentalseg\selftest_ref.bin
+    PCL 1.11.1 DLLs (pcl_*.dll), the VTK 8.2 DLLs PCL was built against,
+    OpenNI2.dll, teaser_registration.dll, teaser_features.dll
+    VC++ 2015-2022 redistributable (x64)
+The model folder is made by tools/dentalseg/export_onnx.py (re-export only
+with it: it rewrites InstanceNormalization, which ONNX Runtime's CPU kernel
+computes imprecisely); the ONNX Runtime and DirectML DLLs come from
+tools/dentalseg/setup_runtime.ps1. package_for_tester.ps1 collects every DLL.
+Windows 10 1903 or newer.
 
 ================================================================================
-3. INCLUDES
+3. CALL
 ================================================================================
-
     #include "registration/dentalregistrationengine.h"
-    #include "registration/RegistrationTypes.h"
-    #include "registration/toothlabelvolume.h"
 
+    ImageRegistration::DentalRegistrationEngine engine;   // keep it: it holds
+                                                           // the AI sessions
+    ImageRegistration::RegistrationInput in;
+    in.sourceStl   = stl;          // vtkPolyData, millimetres, any frame
+    in.targetImage = shallowCopy;  // vtkImageData, one component, read only
+    in.indexToLps  = m;            // voxel index (i,j,k,1) -> DICOM LPS (mm);
+                                   // orthogonal columns of length = spacing;
+                                   // gantry tilt already rectified
+    in.jaw         = Jaw::Upper;   // the operator's choice, never guessed
+    in.progress    = [](double f, const std::string& stage) { ... };  // worker thread
+    in.cancel      = &atomicBool;  // optional; TEASER++/ICP finish first
 
-================================================================================
-4. MINIMAL CALL
-================================================================================
+    ImageRegistration::RegistrationSettings s;
+    s.modelDirectory   = "<dir>\\dentalseg";
+    s.runtimeDirectory = "<dir with the DLLs>";   // empty = exe folder
+    s.cacheDirectory   = "<writable dir>";        // self-test verdicts per device
+    s.stlAsLoaded      = false;                   // true: STL already cut to the crowns
+    // s.crowns.crownDepthMm etc.: see RegistrationTypes.h (provisional values)
 
-You supply the DICOM folder path, the CBCT as vtkImageData, and the STL as
-vtkPolyData.
-
-    // ---- ONCE PER DICOM LOAD --------------------------------------------
-    // loadFor() reads temp_seg_5class.nii.gz and builds an object that can
-    // answer two questions about any point in the CBCT's world frame:
-    //   - is it on the OUTER surface of a tooth?
-    //   - is it beyond the alveolar crest, i.e. crown rather than root?
-    // It measures the two grids' index orientation against your volume at load
-    // time and validates it, because the DICOM and NIfTI readers do not agree
-    // on row order. If any check fails it returns nullptr and puts the reason
-    // in labelReport - it never guesses.
-    std::string labelReport;
-    auto toothLabels = ImageRegistration::ToothLabelVolume::loadFor(
-        dicomFolder.toStdString(),   // std::string path to the DICOM folder
-        dicomVolume,                 // vtkImageData* - raw, straight off the reader
-        &labelReport);               // always filled in, success or failure
-
-    // Log this. It is the ONLY signal that the label path is working.
-    qDebug().noquote() << "Tooth labels:" << QString::fromStdString(labelReport);
-
-    // Keep toothLabels alive while this CBCT is loaded and reuse it for every
-    // registration against that volume. There is no reason to rebuild it.
-
-
-    // ---- PER REGISTRATION ------------------------------------------------
-    ImageRegistration::RegistrationInput input;
-    input.sourceStl   = stlPolyData;   // vtkSmartPointer<vtkPolyData>
-    input.targetImage = dicomVolume;   // MUST be the same object given to loadFor
-    input.toothLabels = toothLabels;   // may be null; see section 6
-
-    // The defaults are calibrated against this pipeline. Leave them alone -
-    // see section 5 before changing anything here.
-    ImageRegistration::RegistrationSettings settings;
-
-    ImageRegistration::DentalRegistrationEngine engine;
-    ImageRegistration::RegistrationResult result =
-        engine.registerStlToImage(input, settings);
-
-    if (!result.success) {
-        qWarning().noquote() << "Registration failed:"
-                             << QString::fromStdString(result.message);
-        return;
-    }
-
-    // A self-check over tens of thousands of points, independent of any
-    // landmarks. The cheapest way to spot a case that went wrong.
-    if (result.autoResidualValid) {
-        qDebug() << "residual RMS(best 50%)" << result.autoResidualRms << "mm"
-                 << "| P50" << result.autoResidualP50 << "mm"
-                 << "| <0.5mm" << result.autoResidualWithin05 << "%";
-    }
-
-    // result.transformMatrix maps the STL INTO the image's world frame.
-    // To DISPLAY the result, skip the filter and use
-    //     actor->SetUserMatrix(result.transformMatrix);
-    // which costs nothing. Use the filter when you need the moved geometry.
-    vtkNew<vtkTransform> xform;
-    xform->SetMatrix(result.transformMatrix);
-
-    vtkNew<vtkTransformPolyDataFilter> place;
-    place->SetInputData(stlPolyData);
-    place->SetTransform(xform);
-    place->Update();
-    vtkPolyData* registeredStl = place->GetOutput();
-
+    RegistrationResult r = engine.registerStlToImage(in, s);   // off the GUI thread
 
 ================================================================================
-5. TWO RULES THAT ARE EASY TO BREAK
+4. RESULT
 ================================================================================
-
-RULE 1 - input.targetImage must be the SAME vtkImageData object passed to
-loadFor(). Raw: not thresholded, smoothed, resampled or cropped. The crown test
-is a voxel lookup in that volume's world frame, so a different copy silently
-looks up the wrong geometry and the result is confidently wrong rather than
-obviously wrong.
-
-Make sure that volume outlives the reader that produced it. A VTK reader owns
-its output; if the reader is a scoped vtkNew, DeepCopy the output into your own
-vtkSmartPointer before the reader goes away.
-
-RULE 2 - do not set fullJawIsoValue, enamelIsoValue, thresholdMin or
-thresholdMax. What they mean now:
-
-    fullJawIsoValue = -350   Contours the MASKED volume, which steps from tooth
-                             to -1000 in a single voxel, so this only positions
-                             the contour within that voxel. It is not a tissue
-                             selector. At 400 a spurious surface appears inside
-                             every tooth; below about -350 the surface pins to
-                             the flat mask face and the normals degrade.
-
-    enamelIsoValue = 400     Fallback path only. Ignored whenever
-                             input.toothLabels is set.
-
-    thresholdMin/Max         Fallback path only. They encode one machine and
-                             one protocol and do not generalise.
-
-enableDiagnostics / diagnosticsDirectory are a debug aid that dumps
-intermediate point clouds. Leave them off in an integration.
-
-crownCrop.method picks how the STL is cut down to its crowns:
-
-    Classical (default)  3-D tooth/gum segmentation of the mesh. Works on
-                         open scans and on closed models with a base, and
-                         ignores flat plates or flaps in the export. If it
-                         cannot level the scan it falls back to Legacy and
-                         the result message says so.
-    Legacy               the previous height-field crop.
-    Off                  the STL is registered as loaded. Only for scans that
-                         are already cut down to the crowns - with a full
-                         model it registers gingiva and base too.
-
+    r.success     false = error, nothing to apply; r.message says why.
+    r.stlToLps    STL -> DICOM patient frame (proper rigid motion).
+    r.stlToData   STL -> the vtkImageData's own frame (what VTK renders).
+    r.confident   false = APPLY THE RESULT and show a warning popup listing
+                  r.reasons. No manual registration is part of this module.
+    r.scores      residual of the CBCT crown points to the placed STL (median,
+                  trimmed RMS, % within 0.5 mm), the measured surface level.
+    r.timings, r.device, r.modelHash, r.path ("ai-teaser-icp"),
+    r.stlSummary / volumeSummary / aiSummary for logs.
 
 ================================================================================
-6. WHAT THE RESULT CONTAINS
+5. HOST DUTIES
 ================================================================================
-
-Populated:
-
-    success              bool    false means nothing usable came back
-    message              string  status, including a warning when the STL crown
-                                 crop looks implausible, and a note when the
-                                 classical crop fell back to the legacy one
-    transformMatrix      vtkMatrix4x4    STL -> image frame
-    stlCropMethod        string  which STL crop ran: classical, legacy, off, or
-                                 "legacy, after classical failed"
-    stlCropSummary       string  one line on what that crop found
-
-    autoResidualValid    bool    false if the residual could not be computed
-    autoResidualRms      double  mm, RMS over the BEST 50% of points. Trimmed
-                                 because roughly half the CBCT crown surface has
-                                 no counterpart in an intraoral scan at all -
-                                 subgingival, and interproximal where the
-                                 scanner cannot reach - so an untrimmed number
-                                 mostly measures that rather than error.
-    autoResidualP50      double  mm, median
-    autoResidualWithin05 double  percent of points under 0.5 mm
-    autoResidualPoints   int     how many points the above is based on
-
-Measured CBCT -> STL: every CBCT crown point to the nearest registered STL
-point.
-
-NOT populated. Declared in the struct but never assigned anywhere in the
-module; they always read false / 0.0. Do not gate on them:
-
-    coarseIcpConverged, fineIcpConverged,
-    coarseFitnessScore, fineFitnessScore
-
+    - Run off the GUI thread; give the module a shallow copy of the volume
+      and do not run VTK pipelines on the objects it reads while it runs.
+    - Build indexToLps from the slice positions (this app's dataloader.cpp
+      shows how: per-slice ImagePositionPatient, row order, gantry tilt
+      rectified with vtkDICOMCTRectifier).
+    - Several series in one folder: the operator picks.
+    - Show the popup when r.confident is false.
+    - Show the credits in THIRD_PARTY_NOTICES.txt (DentalSegmentator CC BY 4.0,
+      ONNX Runtime MIT, DirectML licence, PCL BSD, TEASER++ MIT). If data
+      collection is enabled in VTPS, tell users (DirectML licence clause).
 
 ================================================================================
-7. WHEN THE LABEL FILE IS MISSING
+6. ERRORS YOU CAN SEE
 ================================================================================
-
-If loadFor() returns nullptr and toothLabels is null, the engine falls back to
-the old threshold path. It still returns success == true and still returns a
-transform, so nothing in the result tells you this happened - only labelReport
-does. What is lost:
-
-  - The CBCT crown surface. Stage 1 reverts to thresholding plus morphological
-    closing plus a proximity mask, which is sparse and full of holes.
-  - The occlusal direction in the CBCT frame. This is its only source, and
-    without it the arch-frame candidate poses are never generated, the check
-    that rejects a coarse pose which flips the arch is skipped, and the FPFH
-    normals fall back to being oriented by each cloud's own frame origin -
-    which leaves the two clouds' descriptors not properly comparable.
-
-If your pipeline cannot produce temp_seg_5class.nii.gz, decide deliberately
-whether to run degraded or refuse the case. Do not let it happen silently.
-
-
-================================================================================
-8. NOTES
-================================================================================
-
-TIMING       registerStlToImage() takes seconds. Call it off the GUI thread.
-
-THREADING    Not thread-safe. One DentalRegistrationEngine per worker; do not
-             share an instance across threads.
-
-FILE CASE    dentalregistrationengine.cpp includes "DentalRegistrationEngine.h"
-             and "VtkImageSurfaceExtractor.h" while the files on disk are
-             lowercase. Compiles on Windows, breaks on any case-sensitive
-             filesystem. Fix the includes if you build for Linux or WASM.
+    "AI unavailable: ..."           DLLs or model files missing/corrupt, or the
+                                    CPU fails the self-test (broken install).
+    "The upper/lower teeth were not found in this scan (only ... were)"
+                                    wrong jaw chosen.
+    "The AI found no ... teeth" / "... too little of the ... teeth"
+                                    that jaw is outside the scan or edentulous.
+    "The crowns do not stand out from their surroundings"   no usable edge
+                                    between the crowns and the tissue outside.
+    "Too little crown surface was found in the scan"   as above, or a crop.
+    Messages from the TEASER++/ICP stage ("STL crop produced no points", ...).

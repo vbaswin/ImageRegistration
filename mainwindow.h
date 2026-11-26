@@ -11,10 +11,12 @@
 #include <vtkVolume.h>
 #include <vtkVolumeProperty.h>
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QGroupBox>
 #include <QLabel>
 #include <QMainWindow>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
@@ -64,6 +66,9 @@ public slots:
     void onSelectPointsToggled(bool checked);
     void onLoadStlClicked();
     void onLoadDicomClicked();
+    void onCancelClicked();
+    void onRegistrationProgress(double fraction, const QString& stage);
+    void onRegistrationFinished(const ImageRegistration::RegistrationResult& result);
 
    private:
     void resetSelectPointsMode();
@@ -94,13 +99,13 @@ public slots:
     PrecisionSlider* m_rangeShiftSlider = nullptr;
     QSpinBox* m_rangeShiftSpin = nullptr;
 
-    // The two contour values the registration engine extracts its target
-    // surfaces at. Editable because the right value depends on the series.
-    QSpinBox* m_enamelIsoSpin = nullptr;
-    QSpinBox* m_fullJawIsoSpin = nullptr;
-
-    // Which STL crown crop Auto Register runs (Classical / Legacy / Off).
-    QComboBox* m_stlCropCombo = nullptr;
+    // The operator always says which jaw the STL is; nothing is guessed.
+    QComboBox* m_jawCombo = nullptr;
+    // The STL is already cut down to the crowns: register it as loaded.
+    QCheckBox* m_asLoadedCheck = nullptr;
+    QProgressBar* m_progressBar = nullptr;
+    QLabel* m_progressLabel = nullptr;
+    QPushButton* m_cancelBtn = nullptr;
     QPushButton *m_autoRegisterBtn = nullptr;
     QPushButton* m_selectPointsBtn = nullptr;
     QPushButton* m_clearSelectPointsBtn = nullptr;

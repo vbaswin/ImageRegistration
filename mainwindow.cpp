@@ -12,6 +12,8 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QHBoxLayout>
+#include <QInputDialog>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSlider>
@@ -45,6 +47,13 @@ MainWindow::MainWindow(std::shared_ptr<RegisterViewModel> rVM, QWidget *parent)
             &MainWindow::onLoadStlClicked);
     connect(m_loadDicomBtn, &QPushButton::clicked, this,
             &MainWindow::onLoadDicomClicked);
+    connect(m_cancelBtn, &QPushButton::clicked, this, &MainWindow::onCancelClicked);
+    connect(m_jawCombo, &QComboBox::currentIndexChanged, this,
+            [this](int) { updateControlsEnabled(); });
+    connect(m_regVM.get(), &RegisterViewModel::registrationProgress, this,
+            &MainWindow::onRegistrationProgress);
+    connect(m_regVM.get(), &RegisterViewModel::registrationFinished, this,
+            &MainWindow::onRegistrationFinished);
 
     updateControlsEnabled();
     showRmsMessage("Load an STL and a DICOM folder to begin");
@@ -77,56 +86,27 @@ void MainWindow::setupUI()
     m_autoRegisterBtn->setCheckable(true);
     m_selectPointsBtn->setCheckable(true);
 
-    // The two contour values Auto Register extracts its target surfaces at.
-    // Neither is on screen any more - the right view is a volume rendering -
-    // so they are plain typed settings rather than slider-driven.
-    // Both spin boxes are seeded from the engine's own defaults. They used to
-    // carry their own literals, and because performRegistration() passes the
-    // spin box value straight into the settings, the UI silently overrode
-    // RegistrationTypes.h - editing the default there had no effect at all.
-    const ImageRegistration::RegistrationSettings defaultSettings;
+    // Which jaw the STL is. There is no default: the operator must choose.
+    m_jawCombo = new QComboBox(m_rightControlsWidget);
+    m_jawCombo->addItem("Choose...", -1);
+    m_jawCombo->addItem("Upper", static_cast<int>(ImageRegistration::Jaw::Upper));
+    m_jawCombo->addItem("Lower", static_cast<int>(ImageRegistration::Jaw::Lower));
+    m_jawCombo->setToolTip("Which arch the STL holds. Auto Register needs this.");
 
-    m_enamelIsoSpin = new QSpinBox(m_rightControlsWidget);
-    m_enamelIsoSpin->setRange(-1000, 6000);
-    m_enamelIsoSpin->setSingleStep(50);
-    m_enamelIsoSpin->setValue(qRound(defaultSettings.enamelIsoValue));
-    m_enamelIsoSpin->setToolTip(
-        "Fallback only. Used when no temp_seg_5class.nii.gz sits beside the\n"
-        "DICOM folder, in which case the teeth are located by thresholding the\n"
-        "image to 1800-6000 and contouring at this value. When tooth labels\n"
-        "load, this control has no effect.");
+    m_asLoadedCheck = new QCheckBox("STL is crowns only (use as loaded)", m_rightControlsWidget);
+    m_asLoadedCheck->setToolTip(
+        "Tick for scans already cut down to the tooth crowns. Otherwise the\n"
+        "crowns are found on the STL automatically.");
 
-    m_fullJawIsoSpin = new QSpinBox(m_rightControlsWidget);
-    m_fullJawIsoSpin->setRange(-1000, 6000);
-    m_fullJawIsoSpin->setSingleStep(50);
-    m_fullJawIsoSpin->setValue(qRound(defaultSettings.fullJawIsoValue));
-    m_fullJawIsoSpin->setToolTip(
-        "Where the CBCT tooth surface is drawn. NOT a tissue threshold: the\n"
-        "loaded volume is already masked, so it steps from tooth straight to\n"
-        "-1000 in one voxel and this only positions the contour inside that\n"
-        "voxel.\n\n"
-        "Calibrated against the measured registration error. At 400 the pulp\n"
-        "chamber falls below the value and a false surface appears inside\n"
-        "every tooth; far below -350 the surface pins to the flat mask face\n"
-        "and the shading normals degrade. -350 is the measured optimum.");
-
-    // Which crop cuts the STL down to its crowns before registration. Seeded
-    // from the engine default like the spin boxes above.
-    using CropMethod = ImageRegistration::RegistrationSettings::CrownCrop::Method;
-    m_stlCropCombo = new QComboBox(m_rightControlsWidget);
-    m_stlCropCombo->addItem("Classical", static_cast<int>(CropMethod::Classical));
-    m_stlCropCombo->addItem("Legacy", static_cast<int>(CropMethod::Legacy));
-    m_stlCropCombo->addItem("Off", static_cast<int>(CropMethod::Off));
-    m_stlCropCombo->setCurrentIndex(m_stlCropCombo->findData(
-        static_cast<int>(defaultSettings.crownCrop.method)));
-    m_stlCropCombo->setToolTip(
-        "How the STL is cut down to the tooth crowns before registration.\n\n"
-        "Classical: 3-D tooth/gum segmentation of the mesh. Handles closed\n"
-        "models with a base, flat plates and flaps in the export, and keeps\n"
-        "whole crowns. Falls back to Legacy if it cannot level the scan.\n\n"
-        "Legacy: the previous height-field crop, kept for comparison.\n\n"
-        "Off: the STL is registered as loaded. Use it for scans that are\n"
-        "already cut down to the crowns.");
+    m_progressBar = new QProgressBar(m_rightControlsWidget);
+    m_progressBar->setRange(0, 1000);
+    m_progressBar->setTextVisible(false);
+    m_progressLabel = new QLabel(QString(), m_rightControlsWidget);
+    m_progressLabel->setWordWrap(true);
+    m_cancelBtn = new QPushButton("Cancel", m_rightControlsWidget);
+    m_progressBar->hide();
+    m_progressLabel->hide();
+    m_cancelBtn->hide();
 
     // The slider shifts the volume transfer functions along the scalar axis.
     // Its real starting value is chosen per series in
@@ -212,16 +192,20 @@ void MainWindow::setupUI()
         vLayout->addLayout(row);
     };
 
+    // Top to bottom in the order the operator works: load, choose the jaw,
+    // register, then check with points.
     vLayout->addWidget(m_loadStlBtn);
     vLayout->addWidget(m_loadDicomBtn);
     vLayout->addSpacing(12);
+    addFieldRow("Jaw", m_jawCombo);
+    vLayout->addWidget(m_asLoadedCheck);
     vLayout->addWidget(m_autoRegisterBtn);
+    vLayout->addWidget(m_progressBar);
+    vLayout->addWidget(m_progressLabel);
+    vLayout->addWidget(m_cancelBtn);
+    vLayout->addSpacing(12);
     vLayout->addWidget(m_selectPointsBtn);
     vLayout->addWidget(m_clearSelectPointsBtn);
-    vLayout->addSpacing(12);
-    addFieldRow("Enamel isovalue (fallback)", m_enamelIsoSpin);
-    addFieldRow("Full jaw isovalue", m_fullJawIsoSpin);
-    addFieldRow("STL crown crop", m_stlCropCombo);
     vLayout->addSpacing(12);
     addFieldRow("Volume range shift", m_rangeShiftSpin);
     vLayout->addWidget(m_rangeShiftSlider);
@@ -640,11 +624,18 @@ void MainWindow::refreshScene(bool resetCameras) {
 }
 
 void MainWindow::updateControlsEnabled() {
+    const bool running = m_regVM->isRegistering();
     const bool ready = m_regVM->hasStl() && m_regVM->hasDicom();
 
-    m_autoRegisterBtn->setEnabled(ready);
-    m_selectPointsBtn->setEnabled(ready);
-    m_clearSelectPointsBtn->setEnabled(ready);
+    // Clickable without a jaw: the click then says to choose one, which a
+    // greyed-out button never explained.
+    m_autoRegisterBtn->setEnabled(ready && !running);
+    m_selectPointsBtn->setEnabled(ready && !running);
+    m_clearSelectPointsBtn->setEnabled(ready && !running);
+    m_loadStlBtn->setEnabled(!running);
+    m_loadDicomBtn->setEnabled(!running);
+    m_jawCombo->setEnabled(!running);
+    m_asLoadedCheck->setEnabled(!running);
     m_rangeShiftSlider->setEnabled(m_regVM->hasDicom());
     m_rangeShiftSpin->setEnabled(m_regVM->hasDicom());
 }
@@ -673,28 +664,57 @@ void MainWindow::onLoadStlClicked() {
 
     refreshScene(true);
     updateControlsEnabled();
-    showRmsMessage(m_regVM->hasDicom() ? "Ready - run Auto Register"
+    showRmsMessage(m_regVM->hasDicom() ? "Ready - choose the jaw and run Auto Register"
                                        : "Now load a DICOM folder");
     showAutoAccuracyMessage("Run Auto Register to measure");
 }
 
 void MainWindow::onLoadDicomClicked() {
     const QString dir = QFileDialog::getExistingDirectory(
-        this, "Select DICOM series folder", m_lastDicomDir,
+        this, "Select DICOM folder", m_lastDicomDir,
         QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
 
     if (dir.isEmpty()) {
         return;  // user cancelled
     }
-
     m_lastDicomDir = dir;
+
+    QString error;
+    const QVector<DicomSeriesInfo> series = m_regVM->scanDicomFolder(dir, &error);
+    if (series.isEmpty()) {
+        QMessageBox::warning(this, "Load DICOM", error.isEmpty() ? "No image series found." : error);
+        return;
+    }
+    // Several series: the operator picks one. Nothing is guessed.
+    int chosen = 0;
+    if (series.size() > 1) {
+        // Numbered, so identical descriptions stay distinguishable.
+        QStringList labels;
+        int largest = 0;
+        for (int i = 0; i < series.size(); ++i) {
+            labels << QString("%1. %2").arg(QString::number(i + 1), series[i].label);
+            if (series[i].bytes > series[largest].bytes) {
+                largest = i;
+            }
+        }
+        // The largest series is pre-selected (the volume, normally); the
+        // operator confirms or picks another.
+        bool ok = false;
+        const QString pick = QInputDialog::getItem(
+            this, "Choose the series", "This folder holds several image series:", labels, largest, false, &ok);
+        if (!ok) {
+            return;
+        }
+        chosen = static_cast<int>(labels.indexOf(pick));
+    }
 
     resetSelectPointsMode();
     m_autoRegisterBtn->setChecked(false);
     clearPointMarkers();
 
-    if (!m_regVM->loadDicomFolder(dir)) {
-        showRmsMessage("DICOM load failed - see application output");
+    if (!m_regVM->loadDicomSeries(series[chosen], &error)) {
+        QMessageBox::warning(this, "Load DICOM", "The series could not be loaded:\n" + error);
+        showRmsMessage("DICOM load failed");
         showAutoAccuracyMessage("No data loaded");
         return;
     }
@@ -705,8 +725,8 @@ void MainWindow::onLoadDicomClicked() {
     refreshScene(true);
     updateControlsEnabled();
 
-    qDebug().noquote() << m_regVM->labelStatus();
-    showRmsMessage(m_regVM->hasStl() ? "Ready - run Auto Register"
+    qDebug().noquote() << m_regVM->geometryReport();
+    showRmsMessage(m_regVM->hasStl() ? "Ready - choose the jaw and run Auto Register"
                                      : "Now load an STL file");
     showAutoAccuracyMessage("Run Auto Register to measure");
 }
@@ -727,27 +747,32 @@ void MainWindow::showAutoAccuracyMessage(const QString& text) {
 
 void MainWindow::updateAutoAccuracyDisplay(
     const ImageRegistration::RegistrationResult& result) {
-    if (!result.autoResidualValid) {
+    if (!result.success) {
         showAutoAccuracyMessage("No automatic measure available");
         return;
     }
+    const ImageRegistration::RegistrationScores& s = result.scores;
+    double total = 0.0;
+    for (const auto& t : result.timings) {
+        if (t.first == "total") {
+            total = t.second;
+        }
+    }
 
-    m_autoValueLabel->setText(
-        QString::number(result.autoResidualRms, 'f', 3) + " mm");
-
+    m_autoValueLabel->setText(QString::number(s.residualP50Mm, 'f', 3) + " mm");
     m_autoDetailLabel->setText(
-        QString("median %1 mm | %2% under 0.5 mm\n%3 CBCT surface points\nSTL crop: %4")
-            .arg(QString::number(result.autoResidualP50, 'f', 3))
-            .arg(QString::number(result.autoResidualWithin05, 'f', 1))
-            .arg(result.autoResidualPoints)
-            .arg(QString::fromStdString(result.stlCropMethod)));
-    m_autoDetailLabel->setToolTip(QString::fromStdString(result.stlCropSummary));
+        QString("median residual | %1% of crown points within 0.5 mm\n"
+                "%2 CBCT crown points, surface level %3 | %4\n%5\n%6 s")
+            .arg(QString::number(s.within05, 'f', 1))
+            .arg(s.crownPoints)
+            .arg(QString::number(s.surfaceLevel, 'f', 0))
+            .arg(QString::fromStdString(result.path))
+            .arg(QString::fromStdString(result.device))
+            .arg(QString::number(total, 'f', 1)));
+    m_autoDetailLabel->setToolTip(QString::fromStdString(result.stlSummary + "\n" + result.volumeSummary +
+                                                         "\n" + result.aiSummary));
 
-    // Same thresholds as the picked-point box so the two read alike.
-    const QString colour = result.autoResidualRms < 1.0   ? "#3fa34d"
-                           : result.autoResidualRms < 2.0 ? "#c9a227"
-                                                          : "#c0392b";
-
+    const QString colour = result.confident ? "#3fa34d" : "#c0392b";
     m_autoBox->setStyleSheet(
         QString("QGroupBox { border: 2px solid %1; border-radius: 6px; "
                 "margin-top: 8px; padding: 8px; } "
@@ -831,45 +856,109 @@ void MainWindow::onAutoRegisterClicked(bool checked) {
     vtkNew<vtkMatrix4x4> identityMatrix;
     identityMatrix->Identity();
 
-    if (checked) {
-        setStlRegistrationState(identityMatrix.GetPointer(), false);
-
-        QElapsedTimer timer;
-        timer.start();
-
-        ImageRegistration::RegistrationResult result =
-            m_regVM->performRegistration(
-                m_enamelIsoSpin->value(), m_fullJawIsoSpin->value(),
-                static_cast<ImageRegistration::RegistrationSettings::CrownCrop::Method>(
-                    m_stlCropCombo->currentData().toInt()));
-
-        qDebug() << "Execution Time:" << timer.elapsed() / 1000.0 << "s.";
-
-        if (!result.success) {
-            qWarning() << "Registration failed:"
-                       << QString::fromStdString(result.message);
-
-            m_autoRegisterBtn->setChecked(false);
-            setStlRegistrationState(identityMatrix.GetPointer(), false);
-            showRmsMessage("Registration failed: " +
-                           QString::fromStdString(result.message));
-            showAutoAccuracyMessage("Registration failed");
-            m_renderWindow->Render();
+    if (!checked) {
+        if (m_regVM->isRegistering()) {
+            m_regVM->cancelRegistration();
+            m_progressLabel->setText("Cancelling...");
             return;
         }
-
-        qDebug().noquote() << "Registration:" << QString::fromStdString(result.message);
-        setStlRegistrationState(result.transformMatrix.GetPointer(), true);
-        updateAutoAccuracyDisplay(result);
-        updateRmsDisplay(m_regVM->calculateRMS());
-
-    } else {
-        // Un-toggled: STL is shown unregistered again, so neither the last RMS
-        // nor the automatic measure describes what is on screen.
+        // STL shown unregistered again: neither measure describes the screen.
         setStlRegistrationState(identityMatrix.GetPointer(), false);
         showRmsMessage("Registration cleared");
         showAutoAccuracyMessage("Registration cleared");
+        m_renderWindow->Render();
+        return;
     }
 
+    const int jaw = m_jawCombo->currentData().toInt();
+    // Unchecking below must not re-enter this slot through toggled(false),
+    // which would report "Registration cleared".
+    if (jaw < 0) {
+        {
+            const QSignalBlocker block(m_autoRegisterBtn);
+            m_autoRegisterBtn->setChecked(false);
+        }
+        QMessageBox::information(this, "Auto Register", "Choose the jaw (upper or lower) first.");
+        return;
+    }
+    setStlRegistrationState(identityMatrix.GetPointer(), false);
+    if (!m_regVM->startRegistration(static_cast<ImageRegistration::Jaw>(jaw), m_asLoadedCheck->isChecked())) {
+        const QSignalBlocker block(m_autoRegisterBtn);
+        m_autoRegisterBtn->setChecked(false);
+        return;
+    }
+    m_progressBar->setValue(0);
+    m_progressBar->show();
+    m_progressLabel->setText("Starting...");
+    m_progressLabel->show();
+    m_cancelBtn->show();
+    showAutoAccuracyMessage("Registering...");
+    updateControlsEnabled();
     m_renderWindow->Render();
+}
+
+void MainWindow::onCancelClicked() {
+    if (m_regVM->isRegistering()) {
+        m_regVM->cancelRegistration();
+        m_progressLabel->setText("Cancelling...");
+    }
+}
+
+void MainWindow::onRegistrationProgress(double fraction, const QString& stage) {
+    m_progressBar->setValue(qRound(1000.0 * fraction));
+    m_progressLabel->setText(stage);
+}
+
+void MainWindow::onRegistrationFinished(const ImageRegistration::RegistrationResult& result) {
+    m_progressBar->hide();
+    m_progressLabel->hide();
+    m_cancelBtn->hide();
+
+    vtkNew<vtkMatrix4x4> identityMatrix;
+    identityMatrix->Identity();
+    double total = 0.0;
+    for (const auto& t : result.timings) {
+        if (t.first == "total") {
+            total = t.second;
+        }
+    }
+    qDebug().noquote() << "Registration:" << QString::fromStdString(result.message) << "|" << total << "s";
+    qDebug().noquote() << QString::fromStdString(result.stlSummary);
+    qDebug().noquote() << QString::fromStdString(result.volumeSummary);
+    qDebug().noquote() << QString::fromStdString(result.aiSummary);
+
+    if (!result.success) {
+        m_regVM->acceptResult(result);
+        {
+            const QSignalBlocker block(m_autoRegisterBtn);
+            m_autoRegisterBtn->setChecked(false);
+        }
+        setStlRegistrationState(identityMatrix.GetPointer(), false);
+        showRmsMessage("Registration failed");
+        showAutoAccuracyMessage("Registration failed");
+        updateControlsEnabled();
+        m_renderWindow->Render();
+        if (result.message != "Cancelled.") {
+            QMessageBox::warning(this, "Auto Register", QString::fromStdString(result.message));
+        }
+        return;
+    }
+
+    m_regVM->acceptResult(result);
+    setStlRegistrationState(result.stlToData.GetPointer(), true);
+    updateAutoAccuracyDisplay(result);
+    updateRmsDisplay(m_regVM->calculateRMS());
+    updateControlsEnabled();
+    m_renderWindow->Render();
+
+    if (!result.confident) {
+        QStringList reasons;
+        for (const std::string& r : result.reasons) {
+            reasons << QString::fromStdString("- " + r);
+        }
+        QMessageBox::warning(
+            this, "Registration not confident",
+            "The registration was applied, but the software is not confident it is correct:\n\n" +
+                reasons.join("\n") + "\n\nCheck the fit before using it.");
+    }
 }

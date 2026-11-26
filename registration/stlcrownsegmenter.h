@@ -50,6 +50,11 @@ class StlCrownSegmenter {
         int droppedPieces = 0;         // junk pieces removed
         double flatAreaMm2 = 0.0;      // flat regions set aside
         double crownAreaMm2 = 0.0;
+        // Share of the rough (tooth) surface facing away from occlusal-up. One
+        // arch faces up; an STL holding both arches in occlusion faces both
+        // ways. Measured after the levelling, so `segment = false` has it too.
+        double downFacingShare = 0.0;
+        bool bothArches = false;
         int inputPoints = 0;
         int crownPoints = 0;
         int solverIterations = 0;

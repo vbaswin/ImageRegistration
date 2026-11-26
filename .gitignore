@@ -5,3 +5,7 @@
 /debug_dump
 /tools
 /.claude
+/third_party/onnxruntime-dml
+/third_party/directml
+/third_party/packages
+/models

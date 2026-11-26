@@ -1,54 +1,113 @@
 #pragma once
 
+// Public types of the automatic STL -> CBCT/CT registration module. See
+// RegistrationUsage.txt for the VTPS guide and AUTO_REGISTRATION_PLAN.md
+// ("Redesign 2026-11-26") for the method:
+//   STL crowns (classical crop) and CBCT crown tops (DentalSegmentator AI,
+//   placed on the scan's own outer surface) -> FPFH + TEASER++ -> cascaded ICP.
+
 #include <vtkImageData.h>
 #include <vtkMatrix4x4.h>
 #include <vtkPolyData.h>
 #include <vtkSmartPointer.h>
 
-#include <memory>
+#include <atomic>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace ImageRegistration {
 
-class ToothLabelVolume;
+enum class Jaw { Upper, Lower };
 
 struct RegistrationInput {
+    // The intraoral / model scan, in millimetres, in any frame.
     vtkSmartPointer<vtkPolyData> sourceStl;
+
+    // The CBCT/CT volume. Read only; pass a shallow copy when running on a
+    // worker thread. One scalar component, any scalar type.
     vtkSmartPointer<vtkImageData> targetImage;
 
-    // Null means no usable label file sat beside the DICOM folder, so the
-    // engine takes the old threshold path instead.
-    std::shared_ptr<const ToothLabelVolume> toothLabels;
+    // Maps voxel index (i, j, k, 1) to DICOM patient coordinates (LPS, mm).
+    // Its columns must be orthogonal (gantry tilt rectified by the host) and
+    // their lengths equal to the voxel spacing.
+    vtkSmartPointer<vtkMatrix4x4> indexToLps;
+
+    // The operator's choice. Never guessed.
+    Jaw jaw = Jaw::Upper;
+
+    // Called from the thread that runs the registration: fraction in [0, 1]
+    // and a short stage name. May be empty.
+    std::function<void(double, const std::string&)> progress;
+
+    // Set to true from any thread to cancel. May be null. TEASER++ and ICP
+    // cannot be interrupted; the cancel takes effect after them.
+    const std::atomic<bool>* cancel = nullptr;
+};
+
+enum class ComputeDevice { Auto, CpuOnly, GpuOnly };
+
+// The CBCT side (aicrowns.h). Provisional values; plan step R7 calibrates
+// them on the five ground-truth cases.
+struct CrownTopParams {
+    // Full-resolution AI box: the located teeth plus this margin.
+    double boxMarginMm = 10.0;
+
+    // Crown top: tooth voxels within crownDepthMm below the local top, which
+    // is the highest tooth point within topRadiusMm in the occlusal plane.
+    // Clinical crowns stand 6-10 mm above the gum, so 5 mm stays on enamel.
+    double crownDepthMm = 5.0;
+    double topRadiusMm = 2.5;
+
+    // Outer-surface points are kept within this of the crown-top surface.
+    double shellMm = 1.0;
+
+    // Less of the other jaw's bone than this means a one-jaw scan (a masked
+    // Mandible/Maxilla export). The AI's upper/lower split is then unreliable
+    // (AJAY masked mandible: 1.9 of 6.5 cm3 of crowns labelled upper), so both
+    // tooth labels are used. AJAY: 2.6 cm3 of upper skull in the masked
+    // mandible export, 175 cm3 in the raw scan, 28 cm3 of mandible.
+    double oneJawMaxOtherBoneCm3 = 10.0;
+
+    // Too little crown top or outer surface means no usable teeth: an error.
+    double minCrownTopMm3 = 300.0;
+    int minSurfacePoints = 1500;
+
+    // Volume checks: axes further than this from the patient axes, or slices
+    // thicker than this, are outside the AI's training and lower confidence.
+    double maxObliqueDeg = 30.0;
+    double maxSliceMm = 1.25;
+};
+
+struct ConfidenceParams {
+    double maxResidualP50Mm = 0.5;  // median CBCT crown point -> placed STL, after ICP
+    double minWithin05 = 50.0;      // percent of CBCT crown points within 0.5 mm
 };
 
 struct RegistrationSettings {
-    // Calibrated, not guessed, and NOT a tissue selector. The masked volume
-    // steps from tooth to -1000 in a single voxel, so this positions the
-    // contour WITHIN that voxel. Swept against the CBCT->STL residual: at 400
-    // the pulp chamber falls below the isovalue and a spurious surface is
-    // contoured inside every tooth (P50 1.39 mm); below about -350 the surface
-    // pins to the flat mask face and the normals degrade (P50 0.35 mm at -900).
-    //
-    // MainWindow seeds the "Full jaw isovalue" spin box from this value, so
-    // this is the single source of truth - changing it here does change what
-    // Auto Register uses.
-    double fullJawIsoValue = -350.0;
+    // ---- AI (dentalsegmenter.h) ----
+    // Folder holding model.json, the ONNX file and the self-test files.
+    std::string modelDirectory;
+    // Folder holding onnxruntime.dll and DirectML.dll. Empty = the folder of
+    // the running executable.
+    std::string runtimeDirectory;
+    // Writable folder for the per-device self-test verdicts and timings.
+    std::string cacheDirectory;
+    // Auto uses the faster self-tested device; the other two are for tests.
+    ComputeDevice device = ComputeDevice::Auto;
+    int cpuThreads = 0;  // 0 = physical cores
 
-    // ---- fallback path only (no label file) ----
-    // Retained because the label file carries a temp_ prefix and may be treated
-    // as scratch upstream. thresholdMin/Max encode one machine and one protocol
-    // and are not meaningful when labels are available.
-    //
-    // enamelIsoValue is 400, not 1800, and that is deliberate: vtkImageThreshold
-    // runs with ReplaceOutOn() only, so in-range voxels keep their original
-    // values and the field is {-1000} u [1800, 6000]. The contour value merely
-    // has to sit in that gap, which is why 400 works.
-    double enamelIsoValue = 400.0;
-    double thresholdMin = 1800.0;
-    double thresholdMax = 6000.0;
+    // The STL is already cut down to the crowns: use it as loaded
+    // (crownCrop.method = Off).
+    bool stlAsLoaded = false;
 
-    // Filled by the engine from the tooth labels: unit vector from crest toward
-    // crowns in the target volume's frame. All zeros when unknown (fallback).
+    CrownTopParams crowns;
+    ConfidenceParams confidence;
+
+    // ---- STL crop, TEASER++ and ICP (registrationmodel.cpp, as before) ----
+    // Set by the engine: unit vector from the gums toward the crowns of the
+    // CBCT teeth, in the frame of the target points (LPS).
     double occlusalUpWorld[3] = {0.0, 0.0, 0.0};
 
     // ---- Stage 3: crown extraction from the STL ----
@@ -143,6 +202,11 @@ struct RegistrationSettings {
             // still admits a short segment.
             double minCrownAreaMm2 = 400.0;
             double maxCrownAreaMm2 = 5000.0;
+
+            // Share of the rough (tooth) surface facing away from occlusal-up
+            // above which the STL is taken to hold both arches; registration
+            // then stops and asks for one arch.
+            double bothArchesMaxDownShare = 0.30;
         } classical;
 
         // ---- Legacy (2.5-D height field, options C + D) ----
@@ -215,38 +279,59 @@ struct RegistrationSettings {
     // Stage 5: mutual-support radius.
     double mutualSupportRadiusMm = 1.5;
 
-    bool imageAlreadyThresholded = false;
     bool enableDiagnostics = false;
     std::string diagnosticsDirectory;
 };
 
+struct RegistrationScores {
+    // After ICP, from each CBCT crown point to the placed STL crowns.
+    double residualRmsMm = 0.0;  // trimmed RMS over the best 50 %
+    double residualP50Mm = 0.0;
+    double within05 = 0.0;       // percent within 0.5 mm
+    int crownPoints = 0;         // CBCT crown points measured
+    // The CBCT side: the measured outer-surface level (in the scan's stored
+    // values) and the crown-top volume.
+    double surfaceLevel = 0.0;
+    double crownTopMm3 = 0.0;
+};
+
 struct RegistrationResult {
+    // A transform was produced (and should be applied). False = error,
+    // nothing applied; read `message`.
     bool success = false;
     std::string message;
 
-    vtkSmartPointer<vtkMatrix4x4> transformMatrix =
-        vtkSmartPointer<vtkMatrix4x4>::New();
-
-    bool coarseIcpConverged = false;
-    bool fineIcpConverged = false;
-    double coarseFitnessScore = 0.0;
-    double fineFitnessScore = 0.0;
-
-    // Automatic self-check: distance from every CBCT crown point to the nearest
-    // registered STL point. Independent of the manual point picking, and based
-    // on tens of thousands of points rather than a handful, so it is the better
-    // number of the two - but it only measures the surfaces the pipeline chose
-    // to register, whereas picked points can be placed anywhere.
-    // Which STL crown crop ran ("classical", "legacy", "off", or
-    // "legacy, after classical failed") and one line on what it found.
+    // Written by RegistrationModel: STL -> the frame of the target points,
+    // which the engine passes in LPS. Hosts use stlToData / stlToLps.
+    vtkSmartPointer<vtkMatrix4x4> transformMatrix = vtkSmartPointer<vtkMatrix4x4>::New();
     std::string stlCropMethod;
     std::string stlCropSummary;
-
     bool autoResidualValid = false;
     double autoResidualRms = 0.0;        // over the best 50% of points
     double autoResidualP50 = 0.0;        // median, mm
     double autoResidualWithin05 = 0.0;   // percent under 0.5 mm
     int autoResidualPoints = 0;
+
+    // STL -> the vtkImageData's own physical frame (origin + direction *
+    // index * spacing), i.e. what VTK renders. May include a reflection if
+    // the index axes are left-handed in patient space.
+    vtkSmartPointer<vtkMatrix4x4> stlToData = vtkSmartPointer<vtkMatrix4x4>::New();
+    // STL -> DICOM patient coordinates (LPS). Always a proper rigid motion.
+    vtkSmartPointer<vtkMatrix4x4> stlToLps = vtkSmartPointer<vtkMatrix4x4>::New();
+
+    // When false the host applies the result and shows a warning popup.
+    bool confident = false;
+    std::vector<std::string> reasons;
+
+    std::string path;        // what ran, e.g. "ai-teaser-icp"
+    std::string device;      // what ran the AI
+    std::string modelHash;   // SHA-256 of the ONNX file (first 16 hex digits)
+    RegistrationScores scores;
+    std::vector<std::pair<std::string, double>> timings;  // stage, seconds
+
+    std::string stlSummary;
+    std::string volumeSummary;
+    std::string aiSummary;
 };
 
 }  // namespace ImageRegistration

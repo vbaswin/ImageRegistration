@@ -7,6 +7,7 @@
 #include <QString>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <exception>
@@ -248,9 +249,9 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
             double mm3[5] = {0, 0, 0, 0, 0};
             double s[5] = {0, 0, 0, 0, 0};
         };
-        const double locVoxMm3 = grid.voxelMm3() * 1.25 * 1.25 * 1.25;
         auto statsOf = [&](const LocalisationResult& lr) {
             LabelStats st;
+            const double voxMm3 = grid.voxelMm3() * lr.scale * lr.scale * lr.scale;
             for (int l = 1; l <= 4; ++l) {
                 double w = 0.0, s = 0.0;
                 for (int cz = 0; cz < lr.n[2]; ++cz) {
@@ -268,40 +269,55 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                         }
                     }
                 }
-                st.mm3[l] = w * locVoxMm3;
+                st.mm3[l] = w * voxMm3;
                 st.s[l] = w > 0.0 ? s / w : 0.0;
             }
             return st;
         };
-        auto teethMm3 = [&](const LabelStats& st) {
-            return st.mm3[mi.labelUpperTeeth] + st.mm3[mi.labelLowerTeeth];
+        const int upT = mi.labelUpperTeeth, loT = mi.labelLowerTeeth;
+        auto teethMm3 = [&](const LocalisationResult& lr) {
+            const LabelStats st = statsOf(lr);
+            return st.mm3[upT] + st.mm3[loT];
         };
-        auto localise = [&](LocalisationResult& lr) {
-            return m->seg.localise(vol, grid, lr,
+        auto locate = [&](double scale, LocalisationResult& lr) {
+            return m->seg.localise(vol, grid, scale, lr,
                                    [&](double f, const std::string& s) { return report(0.05 + 0.25 * f, s); },
                                    input.cancel, &err);
         };
 
-        // ---- 3. Coarse AI pass over the whole scan: where are the teeth? ----
-        if (m->haveLoc) {
-            vol.setValueOffset(m->offset);
-        } else {
+        // ---- 3. Locate the teeth: a coarse AI pass over the whole scan ----
+        // At locateScale (2x) it finds every tooth but may mix up upper and
+        // lower; the full-resolution crown tiles below label them. When it finds
+        // no teeth: the fallback scale, then the AI-driven value-offset retry.
+        auto locateTeeth = [&](double scale) -> bool {
             vol.setValueOffset(0.0);
-            if (!localise(m->loc)) {
-                res.aiSummary += m->seg.log();
-                return fail(err);
-            }
             m->offset = 0.0;
-            // AI-driven retry: the stored values gave no teeth at all, so the
-            // scan may store them unlike the AI's training scans (air near 0
-            // instead of -1000). Each of the lowest histogram peaks is tried as
-            // the scan's air; the AI's own result picks the offset.
-            const double teeth0 = teethMm3(statsOf(m->loc));
-            if (teeth0 < cp.minCrownTopMm3) {
-                std::ostringstream note;
-                note << std::fixed << std::setprecision(1) << "No teeth on the stored values (" << teeth0 / 1000.0
-                     << " cm3); retried with value offsets:";
-                double bestTeeth = teeth0, bestOffset = 0.0;
+            m->box = BoxLogits();
+            if (!locate(scale, m->loc)) {
+                return false;
+            }
+            std::ostringstream note;
+            note << std::fixed << std::setprecision(1);
+            double best = teethMm3(m->loc);
+            if (best < cp.minCrownTopMm3 && scale > cp.locateFallbackScale) {
+                LocalisationResult lr;
+                if (!locate(cp.locateFallbackScale, lr)) {
+                    return false;
+                }
+                const double t = teethMm3(lr);
+                note << "Coarse pass at " << scale << "x found " << best / 1000.0 << " cm3 of teeth; at "
+                     << cp.locateFallbackScale << "x " << t / 1000.0 << " cm3.\n";
+                if (t > best) {
+                    best = t;
+                    m->loc = std::move(lr);
+                }
+            }
+            if (best < cp.minCrownTopMm3) {
+                // The scan may store its values unlike the AI's training scans
+                // (air near 0 instead of -1000). Each of the lowest histogram
+                // peaks is tried as the scan's air; the AI's result picks.
+                note << "No teeth on the stored values; retried with value offsets:";
+                double bestOffset = 0.0;
                 int tried = 0;
                 for (double peak : vol.histogramPeaks()) {
                     const double offset = -1000.0 - peak;
@@ -314,88 +330,65 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                     ++tried;
                     vol.setValueOffset(offset);
                     LocalisationResult lr;
-                    if (!localise(lr)) {
-                        res.aiSummary += m->seg.log();
-                        return fail(err);
+                    if (!locate(m->loc.scale, lr)) {
+                        return false;
                     }
-                    const double t = teethMm3(statsOf(lr));
+                    const double t = teethMm3(lr);
                     note << std::setprecision(0) << " " << offset << " -> " << std::setprecision(1) << t / 1000.0
                          << " cm3;";
-                    if (t > bestTeeth) {
-                        bestTeeth = t;
+                    if (t > best) {
+                        best = t;
                         bestOffset = offset;
                         m->loc = std::move(lr);
                     }
                 }
+                note << (tried == 0 ? " none to try" : "") << "\n";
                 vol.setValueOffset(bestOffset);
                 m->offset = bestOffset;
-                res.aiSummary += note.str() + (tried == 0 ? " none to try" : "") + "\n";
             }
+            res.aiSummary += note.str();
             m->haveLoc = true;
+            return true;
+        };
+        if (m->haveLoc) {
+            vol.setValueOffset(m->offset);
+        } else if (!locateTeeth(cp.locateScale)) {
+            res.aiSummary += m->seg.log();
+            return fail(err);
         }
-        if (m->offset != 0.0) {
-            reasons.push_back("The AI found teeth only after shifting this scan's values by " + fixed(m->offset, 0) +
-                              "; check the result.");
-        }
-        const LocalisationResult& loc = m->loc;
-        stage("ai-localise");
-        const LabelStats st = statsOf(loc);
-        const double* labelMm3 = st.mm3;
-        const double* labelS = st.s;
+        stage("ai-locate");
 
         // Which labels are the chosen jaw.
         CrownLabels L;
         L.jawName = jawName;
-        L.ownTeeth = upperJaw ? mi.labelUpperTeeth : mi.labelLowerTeeth;
-        L.otherTeeth = upperJaw ? mi.labelLowerTeeth : mi.labelUpperTeeth;
+        L.ownTeeth = upperJaw ? upT : loT;
+        L.otherTeeth = upperJaw ? loT : upT;
         L.ownBone = upperJaw ? mi.labelUpperSkull : mi.labelMandible;
         int otherBone = upperJaw ? mi.labelMandible : mi.labelUpperSkull;
         L.upPrior = upperJaw ? V3(0.0, 0.0, -1.0) : V3(0.0, 0.0, 1.0);
-        const int upT = mi.labelUpperTeeth, loT = mi.labelLowerTeeth;
-        if (labelMm3[upT] >= 2000.0 && labelMm3[loT] >= 2000.0 && labelS[upT] < labelS[loT] - 1.0) {
-            // Upper teeth below the lower ones: the AI saw the scan upside
-            // down (wrong orientation tags). Its labels are swapped.
-            std::swap(L.ownTeeth, L.otherTeeth);
-            std::swap(L.ownBone, otherBone);
-            reasons.push_back("The AI's upper and lower labels were upside down in this scan; check its orientation.");
-        }
-        const double otherBoneCm3 = labelMm3[otherBone] / 1000.0;
-        const bool overlap = labelMm3[L.ownTeeth] < 500.0 || labelMm3[L.otherTeeth] < 500.0 ||
-                             std::fabs(labelS[L.otherTeeth] - labelS[L.ownTeeth]) < 10.0;
-        L.bothToothLabels = otherBoneCm3 < cp.oneJawMaxOtherBoneCm3 && overlap;
-        {
-            std::ostringstream s;
-            s << std::fixed << std::setprecision(1) << "Coarse AI pass (cm3): upper skull "
-              << labelMm3[mi.labelUpperSkull] / 1000.0 << ", mandible " << labelMm3[mi.labelMandible] / 1000.0
-              << ", upper teeth " << labelMm3[upT] / 1000.0 << ", lower teeth " << labelMm3[loT] / 1000.0
-              << (L.bothToothLabels ? "; one-jaw scan: both tooth labels are the chosen jaw" : "") << "\n";
-            res.aiSummary += s.str();
-        }
-        const double ownTeethMm3 = labelMm3[L.ownTeeth] + (L.bothToothLabels ? labelMm3[L.otherTeeth] : 0.0);
-        if (ownTeethMm3 < cp.minCrownTopMm3) {
-            if (!L.bothToothLabels && labelMm3[L.otherTeeth] >= 1000.0) {
-                return fail("The " + jawName + " teeth were not found in this scan (only " +
-                            (upperJaw ? std::string("lower") : std::string("upper")) +
-                            " teeth were). Check the jaw choice.");
-            }
-            return fail("The AI found no " + jawName + " teeth in this scan (toothless jaws are not supported).");
-        }
 
-        // ---- 4. Full-resolution AI on a box around the chosen teeth ----
-        int lo[3], hi[3];
-        {
+        // ---- 4. Crown tiles: one row of full-resolution tiles on the crowns ----
+        // The box of ALL teeth (both labels) and their median height: both
+        // jaws' crowns lie within about 13 mm of it (ground-truth scans) and a
+        // tile is 50 mm tall. The row covers the box in x and y with half a
+        // tile of overlap. Crown tops on a face of the tiles' box add tiles.
+        std::vector<int> starts[3];
+        auto layout = [&](const LocalisationResult& loc, std::string* error) -> bool {
             const size_t cells = loc.counts[1].size();
+            const double perCell = std::pow(loc.cell / loc.scale, 3.0);
+            const uint32_t thr = static_cast<uint32_t>(std::max(1.0, std::round(0.12 * perCell)));
             std::vector<uint8_t> mask(cells, 0);
             std::vector<uint32_t> cnt(cells, 0);
             for (size_t c = 0; c < cells; ++c) {
-                cnt[c] = loc.counts[L.ownTeeth][c] + (L.bothToothLabels ? loc.counts[L.otherTeeth][c] : 0u);
-                mask[c] = cnt[c] >= 4 ? 1 : 0;
+                cnt[c] = loc.counts[upT][c] + loc.counts[loT][c];
+                mask[c] = cnt[c] >= thr ? 1 : 0;
             }
             std::vector<int32_t> comp;
             std::vector<int64_t> sizes;
             const int K = vol::components6(mask, loc.n, comp, sizes);
             if (K == 0) {
-                return fail("The AI found no " + jawName + " teeth in this scan (toothless jaws are not supported).");
+                *error = "The AI found no teeth in this scan (toothless jaws are not supported).";
+                return false;
             }
             std::vector<double> weight(static_cast<size_t>(K) + 1, 0.0);
             for (size_t c = 0; c < cells; ++c) {
@@ -404,66 +397,174 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                 }
             }
             const double wMax = *std::max_element(weight.begin() + 1, weight.end());
+            // Main tooth components only: stray labels elsewhere would stretch
+            // the box and move the height.
             int cmin[3] = {loc.n[0], loc.n[1], loc.n[2]}, cmax[3] = {-1, -1, -1};
+            std::vector<std::pair<int, double>> heights;  // canonical z of the cell, weight
             for (int cz = 0; cz < loc.n[2]; ++cz) {
                 for (int cy = 0; cy < loc.n[1]; ++cy) {
                     for (int cx = 0; cx < loc.n[0]; ++cx) {
-                        const int32_t k = comp[(static_cast<size_t>(cz) * loc.n[1] + cy) * loc.n[0] + cx];
-                        // The arch may come apart at gaps; keep every real piece.
-                        if (k > 0 && weight[static_cast<size_t>(k)] >= 0.1 * wMax) {
-                            const int c[3] = {cx, cy, cz};
+                        const size_t c = (static_cast<size_t>(cz) * loc.n[1] + cy) * loc.n[0] + cx;
+                        if (comp[c] > 0 && weight[static_cast<size_t>(comp[c])] >= 0.1 * wMax) {
+                            const int q[3] = {cx, cy, cz};
                             for (int a = 0; a < 3; ++a) {
-                                cmin[a] = std::min(cmin[a], c[a]);
-                                cmax[a] = std::max(cmax[a], c[a]);
+                                cmin[a] = std::min(cmin[a], q[a]);
+                                cmax[a] = std::max(cmax[a], q[a]);
                             }
+                            heights.emplace_back(cz, static_cast<double>(cnt[c]));
                         }
                     }
                 }
             }
-            for (int a = 0; a < 3; ++a) {
-                const int mgn = static_cast<int>(std::ceil(cp.boxMarginMm / grid.step[a]));
-                lo[a] = std::clamp(cmin[a] * loc.cell - mgn, 0, grid.S[a] - 1);
-                hi[a] = std::clamp((cmax[a] + 1) * loc.cell + mgn, lo[a] + 1, grid.S[a]);
+            std::sort(heights.begin(), heights.end());
+            double total = 0.0;
+            for (const auto& h : heights) {
+                total += h.second;
             }
-        }
+            double acc = 0.0, zc = 0.0;
+            for (const auto& h : heights) {
+                acc += h.second;
+                if (acc >= 0.5 * total) {
+                    zc = (h.first + 0.5) * loc.cell - 0.5;
+                    break;
+                }
+            }
+            for (int a = 0; a < 3; ++a) {
+                const int P = mi.patchLps[a], S = grid.S[a];
+                auto clampStart = [&](double v) {
+                    return S <= P ? -((P - S) / 2) : std::clamp(static_cast<int>(std::lround(v)), 0, S - P);
+                };
+                starts[a].clear();
+                if (a == 2) {
+                    starts[a].push_back(clampStart(zc - 0.5 * P));
+                } else {
+                    const int mgn = static_cast<int>(std::ceil(cp.boxMarginMm / grid.step[a]));
+                    const double lo = cmin[a] * loc.cell - mgn, hi = (cmax[a] + 1) * loc.cell + mgn;
+                    const double ext = hi - lo;
+                    const int n = ext <= P ? 1 : static_cast<int>(std::ceil((ext - P) / (0.5 * P))) + 1;
+                    for (int k = 0; k < n; ++k) {
+                        starts[a].push_back(clampStart(n == 1 ? 0.5 * (lo + hi) - 0.5 * P : lo + k * (ext - P) / (n - 1)));
+                    }
+                }
+                std::sort(starts[a].begin(), starts[a].end());
+                starts[a].erase(std::unique(starts[a].begin(), starts[a].end()), starts[a].end());
+            }
+            return true;
+        };
+        auto runCrowns = [&](AiCrowns& crowns, std::string* error) -> bool {
+            for (int round = 0; round < 3; ++round) {
+                if (m->box.logits.empty()) {
+                    std::vector<std::array<int, 3>> tiles;
+                    for (int sz : starts[2]) {
+                        for (int sy : starts[1]) {
+                            for (int sx : starts[0]) {
+                                tiles.push_back({sx, sy, sz});
+                            }
+                        }
+                    }
+                    if (!m->seg.computeTiles(vol, grid, tiles, m->box,
+                                             [&](double f, const std::string& s) { return report(0.30 + 0.38 * f, s); },
+                                             input.cancel, error)) {
+                        return false;
+                    }
+                    res.aiSummary += "Crown tiles: " + std::to_string(tiles.size()) + " (" +
+                                     std::to_string(starts[0].size()) + " x " + std::to_string(starts[1].size()) +
+                                     " x " + std::to_string(starts[2].size()) + ").\n";
+                }
+                crowns = buildAiCrowns(vol, grid, m->box, mi, L, cp);
+                if (!crowns.ok) {
+                    return true;
+                }
+                // Crown tops on a face of the tiles' box: add tiles half a tile out.
+                bool grew = false;
+                for (int a = 0; a < 3; ++a) {
+                    const int P = mi.patchLps[a], S = grid.S[a];
+                    if (S <= P) {
+                        continue;
+                    }
+                    const int nxt[2] = {std::max(0, starts[a].front() - P / 2), std::min(S - P, starts[a].back() + P / 2)};
+                    if (crowns.touches[2 * a] && nxt[0] < starts[a].front()) {
+                        starts[a].insert(starts[a].begin(), nxt[0]);
+                        grew = true;
+                    }
+                    if (crowns.touches[2 * a + 1] && nxt[1] > starts[a].back()) {
+                        starts[a].push_back(nxt[1]);
+                        grew = true;
+                    }
+                }
+                if (!grew) {
+                    return true;
+                }
+                m->box = BoxLogits();
+                res.aiSummary += "Crown tiles grown to cover the crowns.\n";
+            }
+            return true;
+        };
+
         AiCrowns crowns;
-        for (int round = 0; round < 4; ++round) {
-            BoxLogits logits;
-            const BoxLogits* previous = m->box.logits.empty() ? nullptr : &m->box;
-            if (!m->seg.computeBox(vol, grid, lo, hi, previous, logits,
-                                   [&](double f, const std::string& s) { return report(0.30 + 0.38 * f, s); },
-                                   input.cancel, &err)) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const LabelStats st = statsOf(m->loc);
+            {
+                std::ostringstream s;
+                s << std::fixed << std::setprecision(1) << "Coarse AI pass at " << m->loc.scale
+                  << "x (cm3): upper skull " << st.mm3[mi.labelUpperSkull] / 1000.0 << ", mandible "
+                  << st.mm3[mi.labelMandible] / 1000.0 << ", teeth " << (st.mm3[upT] + st.mm3[loT]) / 1000.0 << "\n";
+                res.aiSummary += s.str();
+            }
+            // One-jaw scan: a masked export (most of the volume is its fill)
+            // without the other jaw's bone. The AI then calls some crown tops
+            // the other jaw's, so both tooth labels are this jaw's teeth. A raw
+            // scan keeps the AI's own upper/lower labels, right at full
+            // resolution even where the jaws' crowns touch.
+            L.bothToothLabels = vol.paddingShare() >= 0.5 &&
+                                st.mm3[otherBone] / 1000.0 < cp.oneJawMaxOtherBoneCm3;
+            if (!layout(m->loc, &err)) {
+                return fail(err);
+            }
+            if (!runCrowns(crowns, &err)) {
                 res.aiSummary += m->seg.log();
                 return fail(err);
             }
-            m->box = std::move(logits);
-            crowns = buildAiCrowns(vol, grid, m->box, mi, L, cp);
-            if (!crowns.ok) {
-                break;
+            // Full-resolution labels: upper teeth below the lower ones mean the
+            // scan's orientation tags are wrong; the labels are then swapped.
+            const double* bm = crowns.labelMm3;
+            const double* bs = crowns.labelS;
+            if (!L.bothToothLabels && bm[upT] >= 2000.0 && bm[loT] >= 2000.0 && bs[upT] < bs[loT] - 1.0 &&
+                L.ownTeeth == (upperJaw ? upT : loT)) {
+                std::swap(L.ownTeeth, L.otherTeeth);
+                std::swap(L.ownBone, otherBone);
+                reasons.push_back("The AI's upper and lower labels were upside down in this scan; check its orientation.");
+                crowns = buildAiCrowns(vol, grid, m->box, mi, L, cp);
             }
-            // Grow the box where the crown tops run into its faces.
-            bool grew = false;
-            for (int a = 0; a < 3; ++a) {
-                const int half = std::max(1, mi.patchLps[a] / 2);
-                if (crowns.touches[2 * a] && lo[a] > 0) {
-                    lo[a] = std::max(0, lo[a] - half);
-                    grew = true;
+            const bool tooFew = !crowns.ok && (crowns.teethMm3 < cp.minCrownTopMm3 || crowns.crownTopMm3 < cp.minCrownTopMm3);
+            if (tooFew && !L.bothToothLabels && bm[L.otherTeeth] >= 1000.0 && bm[L.ownTeeth] < cp.minCrownTopMm3) {
+                return fail("The " + jawName + " teeth were not found in this scan (only " +
+                            (upperJaw ? std::string("lower") : std::string("upper")) +
+                            " teeth were). Check the jaw choice.");
+            }
+            if (tooFew && attempt == 0 && m->loc.scale > cp.locateFallbackScale) {
+                // Retry finer: the locating pass may have put the tiles off the crowns.
+                res.aiSummary += "Too few " + jawName + " crowns in the tiles; locating again at the fallback scale.\n";
+                if (!locateTeeth(cp.locateFallbackScale)) {
+                    res.aiSummary += m->seg.log();
+                    return fail(err);
                 }
-                if (crowns.touches[2 * a + 1] && hi[a] < grid.S[a]) {
-                    hi[a] = std::min(grid.S[a], hi[a] + half);
-                    grew = true;
-                }
+                continue;
             }
-            if (!grew) {
-                break;
-            }
-            res.aiSummary += "AI box grown to cover the crowns.\n";
+            break;
+        }
+        if (m->offset != 0.0) {
+            reasons.push_back("The AI found teeth only after shifting this scan's values by " + fixed(m->offset, 0) +
+                              "; check the result.");
+        }
+        if (L.bothToothLabels) {
+            res.aiSummary += "One-jaw scan: both tooth labels are the " + jawName + " teeth.\n";
         }
         for (const std::string& n : crowns.notes) {
             res.aiSummary += n + "\n";
         }
         res.aiSummary += m->seg.log();
-        stage("ai-box");
+        stage("ai-crowns");
         if (cancelled()) {
             return fail("Cancelled.");
         }

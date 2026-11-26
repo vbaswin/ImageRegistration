@@ -51,7 +51,16 @@ enum class ComputeDevice { Auto, CpuOnly, GpuOnly };
 // The CBCT side (aicrowns.h). Provisional values; plan step R7 calibrates
 // them on the five ground-truth cases.
 struct CrownTopParams {
-    // Full-resolution AI box: the located teeth plus this margin.
+    // Locating pass: DentalSegmentator over the whole scan at this multiple of
+    // its spacing, no tile overlap. At 2x it finds every tooth (it may mix up
+    // upper and lower, which the full-resolution crown tiles then resolve);
+    // 2.5x already loses teeth (4 ground-truth scans, plan "AI speed"). If it
+    // finds no teeth, the pass is repeated at the fallback scale.
+    double locateScale = 2.0;
+    double locateFallbackScale = 1.25;
+
+    // Full-resolution crown tiles: one row centred on the teeth's median
+    // height, covering the box of all teeth plus this margin.
     double boxMarginMm = 10.0;
 
     // Crown top: tooth voxels within crownDepthMm below the local top, which
@@ -63,11 +72,12 @@ struct CrownTopParams {
     // Outer-surface points are kept within this of the crown-top surface.
     double shellMm = 1.0;
 
-    // Less of the other jaw's bone than this means a one-jaw scan (a masked
-    // Mandible/Maxilla export). The AI's upper/lower split is then unreliable
-    // (AJAY masked mandible: 1.9 of 6.5 cm3 of crowns labelled upper), so both
-    // tooth labels are used. AJAY: 2.6 cm3 of upper skull in the masked
-    // mandible export, 175 cm3 in the raw scan, 28 cm3 of mandible.
+    // A one-jaw scan is a masked Mandible/Maxilla export: at least half of the
+    // volume is its fill, and there is less of the other jaw's bone than this.
+    // The AI's upper/lower split is then unreliable (AJAY masked mandible: 1.9
+    // of 6.5 cm3 of crowns labelled upper), so both tooth labels are used. AJAY:
+    // 2.6 cm3 of upper skull in the masked mandible export, 175 cm3 in the raw
+    // scan, 28 cm3 of mandible. Raw scans keep the AI's own labels.
     double oneJawMaxOtherBoneCm3 = 10.0;
 
     // Too little crown top or outer surface means no usable teeth: an error.

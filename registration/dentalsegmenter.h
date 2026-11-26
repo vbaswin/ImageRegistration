@@ -6,6 +6,7 @@
 // decisions); only the time differs. See AUTO_REGISTRATION_PLAN.md sections
 // 2 (step 4), 3 and 4.
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -71,10 +72,12 @@ struct BoxLogits {
     }
 };
 
-// Whole-volume, coarse AI pass (1.25 x model spacing, no tile overlap):
-// counts of argmax labels 1..4 on cells of `cell` main-grid voxels.
+// Whole-volume, coarse AI pass (`scale` x the model spacing, no tile
+// overlap): counts of argmax labels 1..4 on cells of `cell` main-grid
+// voxels. One count = one voxel of the pass, (scale)^3 main-grid voxels.
 struct LocalisationResult {
     int cell = 4;
+    double scale = 2.0;
     int n[3] = {0, 0, 0};
     std::vector<uint32_t> counts[5];
 };
@@ -114,10 +117,19 @@ class DentalSegmenter {
                     const BoxLogits* previous, BoxLogits& out, const Progress& progress,
                     const std::atomic<bool>* cancel, std::string* error);
 
-    bool localise(const CbctVolume& vol, const CanonicalGrid& mainGrid, LocalisationResult& out,
+    // Averaged logits of exactly these tiles (canonical start positions,
+    // e.g. one row on the crowns) on the box they span, clipped to the grid.
+    // Voxels no tile reached are background.
+    bool computeTiles(const CbctVolume& vol, const CanonicalGrid& grid, const std::vector<std::array<int, 3>>& tiles,
+                      BoxLogits& out, const Progress& progress, const std::atomic<bool>* cancel,
+                      std::string* error);
+    bool localise(const CbctVolume& vol, const CanonicalGrid& mainGrid, double scale, LocalisationResult& out,
                   const Progress& progress, const std::atomic<bool>* cancel, std::string* error);
 
    private:
+    bool runTodo(const CbctVolume& vol, const CanonicalGrid& g, const std::vector<std::array<int, 3>>& todo,
+                 BoxLogits& res, bool reuse, const int dl[3], const int dh[3], const Progress& progress,
+                 const std::atomic<bool>* cancel, std::string* error);
     struct Impl;
     std::unique_ptr<Impl> m;
 };

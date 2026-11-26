@@ -114,6 +114,21 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
         const int z = static_cast<int>(i / (static_cast<size_t>(nx) * static_cast<size_t>(ny)));
         return grid.canonToLps.apply(V3(x + box.lo[0], y + box.lo[1], z + box.lo[2]));
     };
+    // Every label's volume and mean height, before anything can fail.
+    {
+        double w[8] = {0, 0, 0, 0, 0, 0, 0, 0}, sz[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (size_t i = 0; i < N; ++i) {
+            const int l = lab[i];
+            if (l > 0 && l < 8) {
+                w[l] += 1.0;
+                sz[l] += lpsOf(i).z;
+            }
+        }
+        for (int l = 0; l < 8; ++l) {
+            out.labelMm3[l] = w[l] * vox;
+            out.labelS[l] = w[l] > 0.0 ? sz[l] / w[l] : 0.0;
+        }
+    }
 
     // ---- 2. The chosen jaw's teeth, without islands ----
     std::vector<uint8_t> T(N, 0);

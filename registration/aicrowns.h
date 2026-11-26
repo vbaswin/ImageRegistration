@@ -41,6 +41,11 @@ struct AiCrowns {
     std::string error;
     std::vector<std::string> notes;
 
+    // Every AI label on the box at full resolution: volume (mm3) and mean
+    // height (LPS S). Filled before any failure, for the engine's checks.
+    double labelMm3[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double labelS[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
     double teethMm3 = 0.0;        // the chosen teeth after the island clean-up
     double crownTopMm3 = 0.0;
     rm::V3 upLps{0.0, 0.0, 1.0};  // gums -> crowns, unit, LPS

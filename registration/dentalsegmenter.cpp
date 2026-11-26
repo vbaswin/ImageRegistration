@@ -1224,10 +1224,6 @@ bool DentalSegmenter::computeBox(const CbctVolume& vol, const CanonicalGrid& g, 
             }
         }
     }
-    auto inDone = [&](int x, int y, int z) {
-        return reuse && x >= dl[0] && x < dh[0] && y >= dl[1] && y < dh[1] && z >= dl[2] && z < dh[2];
-    };
-
     // Tiles of the fixed whole-volume grid that touch the part not yet done.
     int P[3], stepv[3];
     std::vector<int> starts[3];
@@ -1260,6 +1256,60 @@ bool DentalSegmenter::computeBox(const CbctVolume& vol, const CanonicalGrid& g, 
         out = std::move(res);
         return true;
     }
+    if (!runTodo(vol, g, todo, res, reuse, dl, dh, progress, cancel, error)) {
+        return false;
+    }
+    out = std::move(res);
+    return true;
+}
+
+bool DentalSegmenter::computeTiles(const CbctVolume& vol, const CanonicalGrid& g,
+                                   const std::vector<std::array<int, 3>>& tiles, BoxLogits& out,
+                                   const Progress& progress, const std::atomic<bool>* cancel, std::string* error) {
+    const ModelInfo& mi = m->mi;
+    if (tiles.empty()) {
+        *error = "No AI tiles to run.";
+        return false;
+    }
+    BoxLogits res;
+    res.C = mi.numClasses;
+    for (int c = 0; c < 3; ++c) {
+        int lo = g.S[c], hi = 0;
+        for (const auto& t : tiles) {
+            lo = std::min(lo, std::max(0, t[static_cast<size_t>(c)]));
+            hi = std::max(hi, std::min(g.S[c], t[static_cast<size_t>(c)] + mi.patchLps[c]));
+        }
+        res.lo[c] = std::clamp(lo, 0, g.S[c] - 1);
+        res.hi[c] = std::clamp(hi, res.lo[c] + 1, g.S[c]);
+    }
+    res.logits.assign(res.voxels() * static_cast<size_t>(res.C), 0.0f);
+    const int none[3] = {0, 0, 0};
+    if (!runTodo(vol, g, tiles, res, false, none, none, progress, cancel, error)) {
+        return false;
+    }
+    out = std::move(res);
+    return true;
+}
+
+// Runs the tiles of `todo` and blends their logits (Gaussian weights) into
+// the voxels of `res` not marked done by [dl, dh) when `reuse` is set.
+bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
+                              const std::vector<std::array<int, 3>>& todo, BoxLogits& res, bool reuse,
+                              const int dl[3], const int dh[3], const Progress& progress,
+                              const std::atomic<bool>* cancel, std::string* error) {
+    const ModelInfo& mi = m->mi;
+    const int C = mi.numClasses;
+    const int* L = res.lo;
+    const int* H = res.hi;
+    const int nx = res.dim(0), ny = res.dim(1), nz = res.dim(2);
+    const size_t V = res.voxels();
+    int P[3];
+    for (int c = 0; c < 3; ++c) {
+        P[c] = mi.patchLps[c];
+    }
+    auto inDone = [&](int x, int y, int z) {
+        return reuse && x >= dl[0] && x < dh[0] && y >= dl[1] && y < dh[1] && z >= dl[2] && z < dh[2];
+    };
     int hlo[3], hhi[3];
     for (int c = 0; c < 3; ++c) {
         hlo[c] = g.S[c];
@@ -1385,15 +1435,15 @@ bool DentalSegmenter::computeBox(const CbctVolume& vol, const CanonicalGrid& g, 
             }
         }
     }
-    out = std::move(res);
     return true;
 }
 
-bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainGrid, LocalisationResult& out,
-                               const Progress& progress, const std::atomic<bool>* cancel, std::string* error) {
+bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainGrid, double scale,
+                               LocalisationResult& out, const Progress& progress, const std::atomic<bool>* cancel,
+                               std::string* error) {
     const ModelInfo& mi = m->mi;
     const int C = mi.numClasses;
-    const CanonicalGrid g = makeGrid(vol, 1.25);
+    const CanonicalGrid g = makeGrid(vol, scale);
     std::vector<int> starts[3];
     int P[3];
     for (int c = 0; c < 3; ++c) {
@@ -1412,6 +1462,7 @@ bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainG
         return false;
     }
     out.cell = 4;
+    out.scale = scale;
     for (int c = 0; c < 3; ++c) {
         out.n[c] = (mainGrid.S[c] + out.cell - 1) / out.cell;
     }

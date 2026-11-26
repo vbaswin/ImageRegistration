@@ -411,7 +411,12 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performTEASER(
     params.inlier_selection_mode =
         teaser::RobustRegistrationSolver::INLIER_SELECTION_MODE::PMC_HEU;
     params.max_clique_time_limit = 2.0;
-    params.max_clique_num_threads = 4;
+    // One thread: with several threads the heuristic clique search can return
+    // a different (equally large) clique from run to run, so identical inputs
+    // gave different poses (AJAY lower: 0.59 mm vs 1.09 mm median residual,
+    // same 19,007 CBCT crown points). The graphs here are small (tens to a
+    // few hundred correspondences), so one thread costs nothing noticeable.
+    params.max_clique_num_threads = 1;
 
     teaser::RobustRegistrationSolver solver(params);
     teaser::RegistrationSolution solution =
@@ -814,6 +819,74 @@ Eigen::Matrix4f frameToFrame(const ArchFrame& src, const ArchFrame& dst,
     return T;
 }
 
+// T followed by a turn of `deg` about `axis` through `pivot` (target frame).
+Eigen::Matrix4f turnAbout(const Eigen::Matrix4f& T, const Eigen::Vector3f& axis,
+                          const Eigen::Vector3f& pivot, float deg) {
+    const Eigen::Matrix3f R =
+        Eigen::AngleAxisf(deg * 3.14159265f / 180.0f, axis.normalized()).toRotationMatrix();
+    Eigen::Matrix4f D = Eigen::Matrix4f::Identity();
+    D.block<3, 3>(0, 0) = R;
+    D.block<3, 1>(0, 3) = pivot - R * pivot;
+    return D * T;
+}
+
+// T followed by a shift `d` (target frame).
+Eigen::Matrix4f shiftBy(const Eigen::Matrix4f& T, const Eigen::Vector3f& d) {
+    Eigen::Matrix4f D = Eigen::Matrix4f::Identity();
+    D.block<3, 1>(0, 3) = d;
+    return D * T;
+}
+
+// ICP from `guess`, then the median distance from each target point (CBCT
+// crown tops) to the placed source (STL crowns), and the share within 0.5 mm.
+// The median ignores the parts either side lacks, unlike a mean fitness.
+float refineAndScore(const pcl::PointCloud<pcl::PointXYZ>::Ptr& source,
+                     const pcl::PointCloud<pcl::PointXYZ>::Ptr& target,
+                     const Eigen::Matrix4f& guess, Eigen::Matrix4f& refined,
+                     float& within05) {
+    refined = guess;
+    within05 = 0.0f;
+    if (!source || !target || source->empty() || target->empty()) {
+        return std::numeric_limits<float>::max();
+    }
+    pcl::IterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> icp;
+    icp.setInputSource(source);
+    icp.setInputTarget(target);
+    icp.setMaxCorrespondenceDistance(4.0);
+    icp.setMaximumIterations(30);
+    icp.setUseReciprocalCorrespondences(true);
+    icp.setTransformationEpsilon(1e-6);
+    pcl::PointCloud<pcl::PointXYZ> aligned;
+    icp.align(aligned, guess);
+    if (icp.hasConverged()) {
+        refined = icp.getFinalTransformation();
+    }
+    pcl::PointCloud<pcl::PointXYZ>::Ptr placed(new pcl::PointCloud<pcl::PointXYZ>());
+    pcl::transformPointCloud(*source, *placed, refined);
+    pcl::search::KdTree<pcl::PointXYZ> tree;
+    tree.setInputCloud(placed);
+    std::vector<float> d;
+    d.reserve(target->size());
+    std::vector<int> idx(1);
+    std::vector<float> sq(1);
+    for (const auto& p : target->points) {
+        if (tree.nearestKSearch(p, 1, idx, sq) > 0) {
+            d.push_back(std::sqrt(sq[0]));
+        }
+    }
+    if (d.empty()) {
+        return std::numeric_limits<float>::max();
+    }
+    // ("near" is a Windows macro, hence the longer name.)
+    size_t closeCount = 0;
+    for (const float v : d) {
+        closeCount += v < 0.5f ? 1 : 0;
+    }
+    within05 = static_cast<float>(closeCount) / static_cast<float>(d.size());
+    std::nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
+    return d[d.size() / 2];
+}
+
 }  // namespace
 
 float RegistrationModel::scoreCoarseCandidate(
@@ -844,6 +917,73 @@ float RegistrationModel::scoreCoarseCandidate(
     // already have a partner - otherwise the metric selects its own evidence
     // and a flipped pose scores as well as the right one.
     return static_cast<float>(icp.getFitnessScore());
+}
+
+// The points within depthMm below the local top of the crowns: the highest
+// point within radiusMm in the occlusal plane, along `up` (gums -> cusps). The
+// same rule picks the CBCT crown tops (aicrowns.cpp). An unknown axis (all
+// zeros) returns the input unchanged.
+static pcl::PointCloud<pcl::PointXYZ>::Ptr keepCrownTops(
+    const pcl::PointCloud<pcl::PointXYZ>& in, const double up[3], double depthMm,
+    double radiusMm) {
+    pcl::PointCloud<pcl::PointXYZ>::Ptr out(new pcl::PointCloud<pcl::PointXYZ>());
+    Eigen::Vector3d u(up[0], up[1], up[2]);
+    if (u.norm() < 0.5 || in.empty()) {
+        *out = in;
+        return out;
+    }
+    u.normalize();
+    const Eigen::Vector3d helper =
+        std::fabs(u.x()) < 0.9 ? Eigen::Vector3d::UnitX() : Eigen::Vector3d::UnitY();
+    const Eigen::Vector3d e1 = u.cross(helper).normalized();
+    const Eigen::Vector3d e2 = u.cross(e1);
+    const size_t n = in.size();
+    std::vector<double> pu(n), pv(n), ph(n);
+    double umin = 1e300, vmin = 1e300, umax = -1e300, vmax = -1e300;
+    for (size_t i = 0; i < n; ++i) {
+        const Eigen::Vector3d p(in[i].x, in[i].y, in[i].z);
+        pu[i] = p.dot(e1);
+        pv[i] = p.dot(e2);
+        ph[i] = p.dot(u);
+        umin = std::min(umin, pu[i]);
+        umax = std::max(umax, pu[i]);
+        vmin = std::min(vmin, pv[i]);
+        vmax = std::max(vmax, pv[i]);
+    }
+    const double cell = 0.5;
+    const int nu = static_cast<int>(std::floor((umax - umin) / cell)) + 1;
+    const int nv = static_cast<int>(std::floor((vmax - vmin) / cell)) + 1;
+    std::vector<double> top(static_cast<size_t>(nu) * nv, -1e300);
+    std::vector<size_t> cellOf(n);
+    for (size_t i = 0; i < n; ++i) {
+        const int a = std::clamp(static_cast<int>(std::floor((pu[i] - umin) / cell)), 0, nu - 1);
+        const int b = std::clamp(static_cast<int>(std::floor((pv[i] - vmin) / cell)), 0, nv - 1);
+        cellOf[i] = static_cast<size_t>(b) * nu + a;
+        top[cellOf[i]] = std::max(top[cellOf[i]], ph[i]);
+    }
+    const int R = static_cast<int>(std::ceil(radiusMm / cell));
+    std::vector<double> env(top.size(), -1e300);
+    for (int b = 0; b < nv; ++b) {
+        for (int a = 0; a < nu; ++a) {
+            double m = -1e300;
+            for (int db = -R; db <= R; ++db) {
+                for (int da = -R; da <= R; ++da) {
+                    const int aa = a + da, bb = b + db;
+                    if (aa >= 0 && aa < nu && bb >= 0 && bb < nv &&
+                        (da * da + db * db) * cell * cell <= radiusMm * radiusMm) {
+                        m = std::max(m, top[static_cast<size_t>(bb) * nu + aa]);
+                    }
+                }
+            }
+            env[static_cast<size_t>(b) * nu + a] = m;
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (ph[i] >= env[cellOf[i]] - depthMm) {
+            out->push_back(in[i]);
+        }
+    }
+    return out;
 }
 
 ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
@@ -920,13 +1060,34 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     saveDiagnosticPointCloud(diagnosticPath("new_cropped_source.ply"),
                              *croppedSource);
 
+    // The same part of each crown as the CBCT crown tops: the top
+    // crownDepthMm under the local cusp envelope, along the STL's own
+    // occlusal-up. Skipped when the levelling found no axis.
+    if (settings.crowns.trimStlToCrownTops && !croppedSource->points.empty()) {
+        const size_t before = croppedSource->size();
+        pcl::PointCloud<pcl::PointXYZ>::Ptr trimmed = keepCrownTops(
+            *croppedSource, stlOcclusalUp, settings.crowns.crownDepthMm,
+            settings.crowns.topRadiusMm);
+        if (trimmed->size() >= 100 && trimmed->size() < before) {
+            croppedSource = trimmed;
+            crownReport.summary += "; trimmed to the top " +
+                                   std::to_string(static_cast<int>(settings.crowns.crownDepthMm)) +
+                                   " mm: " + std::to_string(croppedSource->size()) + " of " +
+                                   std::to_string(before) + " points";
+            saveDiagnosticPointCloud(diagnosticPath("trimmed_source.ply"),
+                                     *croppedSource);
+        }
+        qDebug() << "Stage 3: STL crowns trimmed to the crown tops:" << static_cast<int>(before)
+                 << "->" << static_cast<int>(croppedSource->size());
+    }
+
     if (croppedSource->points.empty()) {
         result.message = "STL crop produced no points.";
         return result;
     }
 
     // ---------- Stage 4: coarse alignment ----------
-    const float voxelLeafSize = 0.8f;
+    const float voxelLeafSize = static_cast<float>(settings.teaserVoxelMm);
     const float normalRadius = 2.0f;
     const float featureRadius = 4.5f;
 
@@ -962,6 +1123,8 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
 
     std::vector<Eigen::Matrix4f> candidates;
     std::vector<QString> candidateNames;
+    ArchFrame dstFrame;
+    bool haveFrames = false;
 
     if (haveOcclusalUp) {
         // Both of these have the occlusal direction right by construction, so
@@ -969,7 +1132,8 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
         // anterior/posterior sign is in question, and that is settled by score
         // rather than guessed.
         const ArchFrame srcFrame = computeArchFrame(*sourceDown, stlUp);
-        const ArchFrame dstFrame = computeArchFrame(*targetDown, cbctUp);
+        dstFrame = computeArchFrame(*targetDown, cbctUp);
+        haveFrames = true;
         candidates.push_back(frameToFrame(srcFrame, dstFrame, false));
         candidateNames.push_back("arch-frame");
         candidates.push_back(frameToFrame(srcFrame, dstFrame, true));
@@ -990,19 +1154,50 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
         candidateNames.push_back("teaser (no labels, unconstrained)");
     }
 
-    Eigen::Matrix4f bestPose = teaserPose;
-    float bestScore = std::numeric_limits<float>::max();
+    // Multi-start: every candidate, plus small turns about the occlusal axis
+    // and shifts in the occlusal plane around it. A rough pose a few mm or
+    // degrees off (too few TEASER correspondences, an arch frame skewed by a
+    // partial crop) otherwise leaves ICP in a nearby wrong minimum: one AJAY
+    // lower input gave 0.59, 1.09 and 1.22 mm median residuals. Each start
+    // is refined by ICP on 1 mm clouds and scored on the CBCT crown tops.
+    std::vector<Eigen::Matrix4f> starts;
+    std::vector<QString> startNames;
     for (size_t c = 0; c < candidates.size(); ++c) {
-        Eigen::Matrix4f refined = Eigen::Matrix4f::Identity();
-        const float score =
-            scoreCoarseCandidate(sourceDown, targetDown, candidates[c], refined);
-        qDebug() << "  candidate" << candidateNames[c] << "fitness" << score;
-        if (score < bestScore) {
-            bestScore = score;
-            bestPose = refined;
+        starts.push_back(candidates[c]);
+        startNames.push_back(candidateNames[c]);
+        if (!haveFrames) {
+            continue;
+        }
+        for (const float deg : {-8.0f, -4.0f, 4.0f, 8.0f}) {
+            starts.push_back(turnAbout(candidates[c], dstFrame.axisZ, dstFrame.centroid, deg));
+            startNames.push_back(candidateNames[c] + QString(" turned %1 deg").arg(deg));
+        }
+        for (const float mm : {-3.0f, 3.0f}) {
+            starts.push_back(shiftBy(candidates[c], dstFrame.axisX * mm));
+            startNames.push_back(candidateNames[c] + QString(" shifted %1 mm along").arg(mm));
+            starts.push_back(shiftBy(candidates[c], dstFrame.axisY * mm));
+            startNames.push_back(candidateNames[c] + QString(" shifted %1 mm across").arg(mm));
         }
     }
-    qDebug() << "Stage 4: chose coarse pose with fitness" << bestScore;
+    pcl::PointCloud<pcl::PointXYZ>::Ptr sourceStart = downsampleCloud(croppedSource, 1.0f);
+    pcl::PointCloud<pcl::PointXYZ>::Ptr targetStart = downsampleCloud(coarseTarget, 1.0f);
+    Eigen::Matrix4f bestPose = teaserPose;
+    float bestScore = std::numeric_limits<float>::max();
+    float bestWithin = 0.0f;
+    QString bestName = "teaser";
+    for (size_t s = 0; s < starts.size(); ++s) {
+        Eigen::Matrix4f refined = starts[s];
+        float within = 0.0f;
+        const float score = refineAndScore(sourceStart, targetStart, starts[s], refined, within);
+        if (score < bestScore - 1e-4f || (std::fabs(score - bestScore) <= 1e-4f && within > bestWithin)) {
+            bestScore = score;
+            bestWithin = within;
+            bestPose = refined;
+            bestName = startNames[s];
+        }
+    }
+    qDebug().noquote() << "Stage 4:" << static_cast<int>(starts.size()) << "starts; chose" << bestName
+                       << "- median" << bestScore << "mm," << 100.0f * bestWithin << "% within 0.5 mm";
 
     vtkSmartPointer<vtkMatrix4x4> ransacTransform =
         vtkSmartPointer<vtkMatrix4x4>::New();
@@ -2094,9 +2289,10 @@ void RegistrationModel::saveDiagnosticPointCloud(
         return;
     }
 
-    if (QCoreApplication::arguments().contains("--debug-files")) {
-        pcl::io::savePLYFileASCII(filename, cloud);
-        // qDebug() << "Exported Diagnostic PointCloud:"
-        // << QString::fromStdString(filename);
+    // Written whenever diagnostics are on (the host's debug_dump folder), so the
+    // clouds always belong to the latest run.
+    if (cloud.empty()) {
+        return;
     }
+    pcl::io::savePLYFileBinary(filename, cloud);
 }

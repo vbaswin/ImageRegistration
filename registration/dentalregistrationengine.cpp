@@ -124,6 +124,17 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
               << "\nresidual rms mm: " << res.scores.residualRmsMm << "\nwithin 0.5 mm %: " << res.scores.within05
               << "\ncrown points: " << res.scores.crownPoints << "\nsurface level: " << res.scores.surfaceLevel
               << "\ncrown top mm3: " << res.scores.crownTopMm3 << "\n";
+            if (res.success) {
+                // STL -> LPS, row-major: compare with a reference pose (e.g. the
+                // identity for STLs pre-placed on the raw scan).
+                f << "stl to lps:" << std::setprecision(6);
+                for (int r = 0; r < 4; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        f << ' ' << res.stlToLps->GetElement(r, c);
+                    }
+                }
+                f << "\n" << std::setprecision(3);
+            }
             for (const auto& t : res.timings) {
                 f << "time " << t.first << ": " << t.second << " s\n";
             }

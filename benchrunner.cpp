@@ -60,7 +60,11 @@ int runBench(const QStringList &args)
     const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
     const QJsonArray cases = root.value("cases").toArray();
     if (outPath.isEmpty()) {
-        outPath = root.value("out").toString(QFileInfo(casesPath).dir().filePath("bench_results.json"));
+        outPath = root.value("out").toString("bench_results.json");
+        // A relative name sits next to the cases file, not in the working folder.
+        if (QFileInfo(outPath).isRelative()) {
+            outPath = QFileInfo(casesPath).dir().filePath(outPath);
+        }
     }
 
     ImageRegistration::RegistrationSettings settings;
@@ -129,6 +133,18 @@ int runBench(const QStringList &args)
                                                                          : ImageRegistration::Jaw::Lower;
         ImageRegistration::RegistrationSettings s = settings;
         s.stlAsLoaded = c.value("stl_as_loaded").toBool(false);
+        // Optional overrides, per case or for the whole file, to compare
+        // settings without rebuilding: crown depth and TEASER voxel size (mm).
+        const double depth = c.value("crown_depth_mm").toDouble(root.value("crown_depth_mm").toDouble(0.0));
+        if (depth > 0.0) {
+            s.crowns.crownDepthMm = depth;
+        }
+        const double voxel = c.value("teaser_voxel_mm").toDouble(root.value("teaser_voxel_mm").toDouble(0.0));
+        if (voxel > 0.0) {
+            s.teaserVoxelMm = voxel;
+        }
+        r["crown_depth_mm"] = s.crowns.crownDepthMm;
+        r["teaser_voxel_mm"] = s.teaserVoxelMm;
         const ImageRegistration::RegistrationResult res = engine.registerStlToImage(input, s);
 
         r["success"] = res.success;

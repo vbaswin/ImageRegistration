@@ -65,9 +65,18 @@ struct CrownTopParams {
 
     // Crown top: tooth voxels within crownDepthMm below the local top, which
     // is the highest tooth point within topRadiusMm in the occlusal plane.
-    // Clinical crowns stand 6-10 mm above the gum, so 5 mm stays on enamel.
-    double crownDepthMm = 5.0;
+    // Clinical crowns stand 6-10 mm above the gum. User's choice, 6 mm (more
+    // of each crown). AJAY lower, CBCT crown points to the STL at the best fit:
+    //   5 mm: median 0.56, 10% > 1.5 mm;  6 mm: 0.60, 13%;  7 mm: 0.67, 19%;  8 mm: 0.75, 24%.
+    double crownDepthMm = 6.0;
     double topRadiusMm = 2.5;
+
+    // Trim the STL crown crop by the same rule (top crownDepthMm under its own
+    // cusp envelope, along its occlusal-up) so that TEASER++ and ICP compare
+    // the same part of each crown. The deeper STL parts, toward the gum line,
+    // had a CBCT surface point within 1 mm for only 69% of their vertices
+    // (AJAY lower), against 81% within the top 5 mm.
+    bool trimStlToCrownTops = true;
 
     // Outer-surface points are kept within this of the crown-top surface.
     double shellMm = 1.0;
@@ -285,6 +294,10 @@ struct RegistrationSettings {
         double minFootprintMm2 = 250.0;
         double maxFootprintMm2 = 2600.0;
     } crownCrop;
+
+    // Stage 4: both clouds are thinned to this voxel size (mm) for the FPFH
+    // features and TEASER++; the cascaded ICP refines on the full clouds.
+    double teaserVoxelMm = 0.6;
 
     // Stage 5: mutual-support radius.
     double mutualSupportRadiusMm = 1.5;

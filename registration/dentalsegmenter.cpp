@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <map>
 #include <sstream>
@@ -511,6 +512,45 @@ bool resampleRegion(const CbctVolume& vol, const CanonicalGrid& g, const ModelIn
         R.stride[c] = a == 0 ? 1 : (a == 1 ? M[0] : plane);
     }
     return true;
+}
+
+// Network input of the tile at canonical start `s` (tensor order), 0
+// (normalised) outside the grid as nnU-Net pads. False when the tile is all
+// air: nothing for the AI to label.
+bool fillTileInput(const ModelInfo& mi, const CanonicalGrid& g, const Region& R, const int s[3], float* in) {
+    const int* Pt = mi.patch;
+    std::vector<long long> off[3];
+    for (int d = 0; d < 3; ++d) {
+        const int c = mi.tensorToLps[d];
+        off[d].resize(static_cast<size_t>(Pt[d]));
+        for (int q = 0; q < Pt[d]; ++q) {
+            const int o = s[c] + q;
+            off[d][static_cast<size_t>(q)] = (o >= 0 && o < g.S[c]) ? (o - R.hlo[c]) * R.stride[c] : -1;
+        }
+    }
+    std::vector<float> rowMax(static_cast<size_t>(Pt[0]), -1e30f);
+#pragma omp parallel for schedule(static)
+    for (int q0 = 0; q0 < Pt[0]; ++q0) {
+        const long long a = off[0][static_cast<size_t>(q0)];
+        float mx = -1e30f;
+        for (int q1 = 0; q1 < Pt[1]; ++q1) {
+            float* dst = in + (static_cast<size_t>(q0) * Pt[1] + q1) * Pt[2];
+            const long long b = off[1][static_cast<size_t>(q1)];
+            for (int q2 = 0; q2 < Pt[2]; ++q2) {
+                const long long c = off[2][static_cast<size_t>(q2)];
+                const float v = (a < 0 || b < 0 || c < 0) ? 0.0f : R.v[static_cast<size_t>(a + b + c)];
+                dst[q2] = v;
+                mx = v > mx ? v : mx;
+            }
+        }
+        rowMax[static_cast<size_t>(q0)] = mx;
+    }
+    float vmax = -1e30f;
+    for (const float v : rowMax) {
+        vmax = v > vmax ? v : vmax;
+    }
+    const float vAir = static_cast<float>((mi.clipLow - mi.mean) / mi.stdDev);
+    return !(vmax <= vAir + 1e-6f);
 }
 
 }  // namespace
@@ -1330,39 +1370,16 @@ bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
     }
 
     std::vector<float> wsum(V, 0.0f);
-    std::vector<float> input(m->patchVoxels), logits(m->patchVoxels * static_cast<size_t>(C));
-    const float vAir = static_cast<float>((mi.clipLow - mi.mean) / mi.stdDev);
+    const size_t pv = m->patchVoxels;
+    std::vector<float> inBuf[2], outBuf[2];
+    for (int b = 0; b < 2; ++b) {
+        inBuf[b].resize(pv);
+        outBuf[b].resize(pv * static_cast<size_t>(C));
+    }
     const int* Pt = mi.patch;
-    for (size_t ti = 0; ti < todo.size(); ++ti) {
-        const int* s = todo[ti].data();
-        // Input: region values, 0 (normalised) outside the volume as nnU-Net pads.
-        std::vector<long long> off[3];
-        for (int d = 0; d < 3; ++d) {
-            const int c = mi.tensorToLps[d];
-            off[d].resize(static_cast<size_t>(Pt[d]));
-            for (int q = 0; q < Pt[d]; ++q) {
-                const int o = s[c] + q;
-                off[d][static_cast<size_t>(q)] = (o >= 0 && o < g.S[c]) ? (o - R.hlo[c]) * R.stride[c] : -1;
-            }
-        }
-        float vmaxTile = -1e30f;
-        for (int q0 = 0; q0 < Pt[0]; ++q0) {
-            for (int q1 = 0; q1 < Pt[1]; ++q1) {
-                float* dst = input.data() + (static_cast<size_t>(q0) * Pt[1] + q1) * Pt[2];
-                const long long a = off[0][static_cast<size_t>(q0)], b = off[1][static_cast<size_t>(q1)];
-                for (int q2 = 0; q2 < Pt[2]; ++q2) {
-                    const long long c = off[2][static_cast<size_t>(q2)];
-                    const float v = (a < 0 || b < 0 || c < 0) ? 0.0f : R.v[static_cast<size_t>(a + b + c)];
-                    dst[q2] = v;
-                    vmaxTile = v > vmaxTile ? v : vmaxTile;
-                }
-            }
-        }
-        if (!(vmaxTile <= vAir + 1e-6f)) {
-            if (!m->runTile(input.data(), logits.data(), cancel, error)) {
-                return false;
-            }
-            // Accumulate into the box voxels not taken from `previous`.
+    // Blends one tile's logits (Gaussian weights) into the box voxels not
+    // taken from `previous`.
+    auto accumulate = [&](const int* s, const float* logits) {
             std::vector<int> boxq[3];
             for (int d = 0; d < 3; ++d) {
                 const int c = mi.tensorToLps[d];
@@ -1405,15 +1422,63 @@ bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
                     }
                 }
             }
+    };
+
+    // Tiles in `todo` order; all-air ones are skipped. While the AI runs one
+    // tile (its own thread, one Run at a time), the tile before it is blended
+    // and the next one's input is filled. Blending stays in `todo` order, so
+    // every sum is the same as running the tiles one at a time.
+    const int n = static_cast<int>(todo.size());
+    int reported = 0, ti = 0;
+    bool stop = false;
+    auto tick = [&]() {
+        ++reported;
+        if (progress && !progress(static_cast<double>(reported) / static_cast<double>(n),
+                                  "AI segmentation, tile " + std::to_string(reported) + " of " + std::to_string(n))) {
+            stop = true;
         }
-        if (progress && !progress(static_cast<double>(ti + 1) / static_cast<double>(todo.size()),
-                                  "AI segmentation, tile " + std::to_string(ti + 1) + " of " +
-                                      std::to_string(todo.size()))) {
-            *error = "Cancelled.";
+    };
+    auto nextInput = [&](int b) -> int {
+        while (ti < n && !stop) {
+            const int t = ti++;
+            if (fillTileInput(mi, g, R, todo[static_cast<size_t>(t)].data(), inBuf[b].data())) {
+                return t;
+            }
+            tick();
+        }
+        return -1;
+    };
+    int buf = 0, prev = -1;
+    int cur = nextInput(buf);
+    while (cur >= 0 && !stop) {
+        const int b = buf;
+        std::string runErr;
+        std::future<bool> run = std::async(std::launch::async, [this, b, cancel, &inBuf, &outBuf, &runErr]() {
+            return m->runTile(inBuf[b].data(), outBuf[b].data(), cancel, &runErr);
+        });
+        if (prev >= 0) {
+            accumulate(todo[static_cast<size_t>(prev)].data(), outBuf[1 - b].data());
+            tick();
+        }
+        const int next = nextInput(1 - b);
+        if (!run.get()) {
+            *error = runErr;
             return false;
         }
+        prev = cur;
+        cur = next;
+        buf = 1 - b;
+    }
+    if (prev >= 0 && !stop) {
+        accumulate(todo[static_cast<size_t>(prev)].data(), outBuf[1 - buf].data());
+        tick();
+    }
+    if (stop) {
+        *error = "Cancelled.";
+        return false;
     }
     // Average; voxels no tile reached (all-air tiles) are background.
+#pragma omp parallel for schedule(static)
     for (int z = 0; z < nz; ++z) {
         for (int y = 0; y < ny; ++y) {
             for (int x = 0; x < nx; ++x) {
@@ -1439,8 +1504,8 @@ bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
 }
 
 bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainGrid, double scale,
-                               LocalisationResult& out, const Progress& progress, const std::atomic<bool>* cancel,
-                               std::string* error) {
+                               const LocateOptions& opt, LocalisationResult& out, const Progress& progress,
+                               const std::atomic<bool>* cancel, std::string* error) {
     const ModelInfo& mi = m->mi;
     const int C = mi.numClasses;
     const CanonicalGrid g = makeGrid(vol, scale);
@@ -1482,94 +1547,298 @@ bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainG
                 std::clamp(static_cast<int>(std::floor((om + 0.5) / out.cell)), 0, out.n[c] - 1);
         }
     }
-    const int* Pt = mi.patch;
-    std::vector<float> input(m->patchVoxels), logits(m->patchVoxels * static_cast<size_t>(C));
-    const float vAir = static_cast<float>((mi.clipLow - mi.mean) / mi.stdDev);
-    const size_t total = starts[0].size() * starts[1].size() * starts[2].size();
-    size_t done = 0;
+
+    // The tiles of the whole-scan grid, x fastest (the full pass's order).
+    struct Tile {
+        int s[3] = {0, 0, 0};
+        long long bright = 0;  // voxels at or above the scan's bright level
+        bool done = false;     // run, running, or skipped as all air
+        long long teeth = 0;   // tooth voxels the AI found in it
+        int tlo[3] = {1 << 30, 1 << 30, 1 << 30}, thi[3] = {-1, -1, -1};  // their canonical box
+    };
+    std::vector<Tile> tiles;
     for (int sz : starts[2]) {
         for (int sy : starts[1]) {
             for (int sx : starts[0]) {
-                const int s[3] = {sx, sy, sz};
-                std::vector<long long> off[3];
-                std::vector<int> canon[3];
-                for (int d = 0; d < 3; ++d) {
-                    const int c = mi.tensorToLps[d];
-                    off[d].resize(static_cast<size_t>(Pt[d]));
-                    canon[d].resize(static_cast<size_t>(Pt[d]));
-                    for (int q = 0; q < Pt[d]; ++q) {
-                        const int o = s[c] + q;
-                        const bool in = o >= 0 && o < g.S[c];
-                        off[d][static_cast<size_t>(q)] = in ? (o - R.hlo[c]) * R.stride[c] : -1;
-                        canon[d][static_cast<size_t>(q)] = in ? o : -1;
-                    }
-                }
-                float vmaxTile = -1e30f;
-                for (int q0 = 0; q0 < Pt[0]; ++q0) {
-                    for (int q1 = 0; q1 < Pt[1]; ++q1) {
-                        float* dst = input.data() + (static_cast<size_t>(q0) * Pt[1] + q1) * Pt[2];
-                        const long long a = off[0][static_cast<size_t>(q0)], b = off[1][static_cast<size_t>(q1)];
-                        for (int q2 = 0; q2 < Pt[2]; ++q2) {
-                            const long long c = off[2][static_cast<size_t>(q2)];
-                            const float v = (a < 0 || b < 0 || c < 0) ? 0.0f : R.v[static_cast<size_t>(a + b + c)];
-                            dst[q2] = v;
-                            vmaxTile = v > vmaxTile ? v : vmaxTile;
-                        }
-                    }
-                }
-                ++done;
-                if (!(vmaxTile <= vAir + 1e-6f)) {
-                    if (!m->runTile(input.data(), logits.data(), cancel, error)) {
-                        return false;
-                    }
-                    for (int q0 = 0; q0 < Pt[0]; ++q0) {
-                        const int o0 = canon[0][static_cast<size_t>(q0)];
-                        if (o0 < 0) {
-                            continue;
-                        }
-                        for (int q1 = 0; q1 < Pt[1]; ++q1) {
-                            const int o1 = canon[1][static_cast<size_t>(q1)];
-                            if (o1 < 0) {
-                                continue;
-                            }
-                            for (int q2 = 0; q2 < Pt[2]; ++q2) {
-                                const int o2 = canon[2][static_cast<size_t>(q2)];
-                                if (o2 < 0) {
-                                    continue;
-                                }
-                                const size_t q = (static_cast<size_t>(q0) * Pt[1] + q1) * Pt[2] + q2;
-                                int best = 0;
-                                float bv = logits[q];
-                                for (int ch = 1; ch < C; ++ch) {
-                                    const float x = logits[static_cast<size_t>(ch) * m->patchVoxels + q];
-                                    if (x > bv) {
-                                        bv = x;
-                                        best = ch;
-                                    }
-                                }
-                                if (best < 1 || best > 4) {
-                                    continue;
-                                }
-                                int o[3];
-                                o[mi.tensorToLps[0]] = o0;
-                                o[mi.tensorToLps[1]] = o1;
-                                o[mi.tensorToLps[2]] = o2;
-                                const size_t cell = (static_cast<size_t>(cellOf[2][static_cast<size_t>(o[2])]) * out.n[1] +
-                                                     cellOf[1][static_cast<size_t>(o[1])]) * out.n[0] +
-                                                    cellOf[0][static_cast<size_t>(o[0])];
-                                ++out.counts[best][cell];
-                            }
-                        }
-                    }
-                }
-                if (progress && !progress(static_cast<double>(done) / static_cast<double>(total),
-                                          "AI localisation, tile " + std::to_string(done) + " of " +
-                                              std::to_string(total))) {
-                    *error = "Cancelled.";
-                    return false;
+                Tile t;
+                t.s[0] = sx;
+                t.s[1] = sy;
+                t.s[2] = sz;
+                tiles.push_back(t);
+            }
+        }
+    }
+    const int nT = static_cast<int>(tiles.size());
+    out.tilesTotal = nT;
+    out.tilesRun = 0;
+    const float vAir = static_cast<float>((mi.clipLow - mi.mean) / mi.stdDev);
+
+    // Bright level: the top 0.5 % of the scan's non-air voxels. Enamel is the
+    // densest tissue, so the tiles holding teeth are among the brightest.
+    if (opt.grow) {
+        constexpr int NB = 1024, CH = 64;
+        const float vTop = static_cast<float>((mi.clipHigh - mi.mean) / mi.stdDev);
+        const float binScale = static_cast<float>(NB) / std::max(1e-6f, vTop - vAir);
+        const long long N = static_cast<long long>(R.v.size());
+        std::vector<long long> hist(static_cast<size_t>(CH) * NB, 0);
+#pragma omp parallel for schedule(static)
+        for (int ch = 0; ch < CH; ++ch) {
+            long long* h = hist.data() + static_cast<size_t>(ch) * NB;
+            const long long a = N * ch / CH, b = N * (ch + 1) / CH;
+            for (long long i = a; i < b; ++i) {
+                const float v = R.v[static_cast<size_t>(i)];
+                if (v > vAir + 1e-6f) {
+                    ++h[std::clamp(static_cast<int>((v - vAir) * binScale), 0, NB - 1)];
                 }
             }
         }
+        std::vector<long long> total(NB, 0);
+        long long nonAir = 0;
+        for (int ch = 0; ch < CH; ++ch) {
+            for (int k = 0; k < NB; ++k) {
+                total[static_cast<size_t>(k)] += hist[static_cast<size_t>(ch) * NB + k];
+            }
+        }
+        for (const long long v : total) {
+            nonAir += v;
+        }
+        const long long want = std::max<long long>(1, nonAir / 200);
+        long long acc = 0;
+        int kb = NB - 1;
+        for (; kb > 0; --kb) {
+            acc += total[static_cast<size_t>(kb)];
+            if (acc >= want) {
+                break;
+            }
+        }
+        const float brightLevel = vAir + static_cast<float>(kb) / binScale;
+        for (Tile& t : tiles) {
+            int lo[3], hi[3];
+            for (int c = 0; c < 3; ++c) {
+                lo[c] = std::max(0, t.s[c]);
+                hi[c] = std::min(g.S[c], t.s[c] + P[c]);
+            }
+            long long cnt = 0;
+#pragma omp parallel for reduction(+ : cnt) schedule(static)
+            for (int o2 = lo[2]; o2 < hi[2]; ++o2) {
+                for (int o1 = lo[1]; o1 < hi[1]; ++o1) {
+                    const long long base = (o2 - R.hlo[2]) * R.stride[2] + (o1 - R.hlo[1]) * R.stride[1];
+                    for (int o0 = lo[0]; o0 < hi[0]; ++o0) {
+                        cnt += R.v[static_cast<size_t>(base + (o0 - R.hlo[0]) * R.stride[0])] >= brightLevel ? 1 : 0;
+                    }
+                }
+            }
+            t.bright = cnt;
+        }
+    }
+
+    // Which tile runs next, from the tiles absorbed so far.
+    const int upT = mi.labelUpperTeeth, loT = mi.labelLowerTeeth;
+    const double voxMm3 = g.voxelMm3();
+    int margin[3];
+    for (int c = 0; c < 3; ++c) {
+        margin[c] = static_cast<int>(std::ceil(opt.growMarginMm / g.step[c]));
+    }
+    const long long seedVox = static_cast<long long>(std::ceil(opt.seedMm3 / voxMm3));
+    const long long speckVox = static_cast<long long>(std::ceil(20.0 / voxMm3));  // smaller: no growing
+    std::vector<char> required(static_cast<size_t>(nT), 0);
+    long long teethFound = 0, brightestTeeth = 0;
+    auto pickNext = [&]() -> int {
+        if (!opt.grow) {
+            for (int t = 0; t < nT; ++t) {
+                if (!tiles[static_cast<size_t>(t)].done) {
+                    return t;
+                }
+            }
+            return -1;
+        }
+        if (teethFound >= seedVox) {
+            for (int t = 0; t < nT; ++t) {
+                const Tile& u = tiles[static_cast<size_t>(t)];
+                if (!u.done && (required[static_cast<size_t>(t)] != 0 ||
+                                (brightestTeeth > 0 && u.bright >= opt.brightShare * brightestTeeth))) {
+                    return t;
+                }
+            }
+            return -1;
+        }
+        // Still looking for the teeth: brightest first; with too few teeth in
+        // all the bright tiles, every remaining tile, as the full pass.
+        int best = -1;
+        for (int t = 0; t < nT; ++t) {
+            const Tile& u = tiles[static_cast<size_t>(t)];
+            if (!u.done && u.bright > 0 && (best < 0 || u.bright > tiles[static_cast<size_t>(best)].bright)) {
+                best = t;
+            }
+        }
+        if (best >= 0) {
+            return best;
+        }
+        for (int t = 0; t < nT; ++t) {
+            if (!tiles[static_cast<size_t>(t)].done) {
+                return t;
+            }
+        }
+        return -1;
+    };
+
+    // Labels of a finished tile: counts per main-grid cell, its teeth and
+    // their box, and the neighbours those teeth come close to.
+    const int* Pt = mi.patch;
+    const size_t pv = m->patchVoxels;
+    std::vector<uint8_t> lab(pv);
+    auto absorb = [&](Tile& t, const float* logits) {
+        std::vector<int> canon[3];
+        for (int d = 0; d < 3; ++d) {
+            const int c = mi.tensorToLps[d];
+            canon[d].resize(static_cast<size_t>(Pt[d]));
+            for (int q = 0; q < Pt[d]; ++q) {
+                const int o = t.s[c] + q;
+                canon[d][static_cast<size_t>(q)] = (o >= 0 && o < g.S[c]) ? o : -1;
+            }
+        }
+#pragma omp parallel for schedule(static)
+        for (int q0 = 0; q0 < Pt[0]; ++q0) {
+            for (int q1 = 0; q1 < Pt[1]; ++q1) {
+                const size_t row = (static_cast<size_t>(q0) * Pt[1] + q1) * Pt[2];
+                for (int q2 = 0; q2 < Pt[2]; ++q2) {
+                    const size_t q = row + q2;
+                    int best = 0;
+                    float bv = logits[q];
+                    for (int ch = 1; ch < C; ++ch) {
+                        const float x = logits[static_cast<size_t>(ch) * pv + q];
+                        if (x > bv) {
+                            bv = x;
+                            best = ch;
+                        }
+                    }
+                    lab[q] = static_cast<uint8_t>(best);
+                }
+            }
+        }
+        for (int q0 = 0; q0 < Pt[0]; ++q0) {
+            const int o0 = canon[0][static_cast<size_t>(q0)];
+            if (o0 < 0) {
+                continue;
+            }
+            for (int q1 = 0; q1 < Pt[1]; ++q1) {
+                const int o1 = canon[1][static_cast<size_t>(q1)];
+                if (o1 < 0) {
+                    continue;
+                }
+                for (int q2 = 0; q2 < Pt[2]; ++q2) {
+                    const int o2 = canon[2][static_cast<size_t>(q2)];
+                    if (o2 < 0) {
+                        continue;
+                    }
+                    const int l = lab[(static_cast<size_t>(q0) * Pt[1] + q1) * Pt[2] + q2];
+                    if (l < 1 || l > 4) {
+                        continue;
+                    }
+                    int o[3];
+                    o[mi.tensorToLps[0]] = o0;
+                    o[mi.tensorToLps[1]] = o1;
+                    o[mi.tensorToLps[2]] = o2;
+                    const size_t cell = (static_cast<size_t>(cellOf[2][static_cast<size_t>(o[2])]) * out.n[1] +
+                                         cellOf[1][static_cast<size_t>(o[1])]) * out.n[0] +
+                                        cellOf[0][static_cast<size_t>(o[0])];
+                    ++out.counts[l][cell];
+                    if (l == upT || l == loT) {
+                        ++t.teeth;
+                        for (int c = 0; c < 3; ++c) {
+                            t.tlo[c] = std::min(t.tlo[c], o[c]);
+                            t.thi[c] = std::max(t.thi[c], o[c]);
+                        }
+                    }
+                }
+            }
+        }
+        teethFound += t.teeth;
+        if (opt.grow && t.teeth >= speckVox) {
+            brightestTeeth = std::max(brightestTeeth, t.bright);
+            for (int u = 0; u < nT; ++u) {
+                const Tile& w = tiles[static_cast<size_t>(u)];
+                // ("near" is a Windows macro, hence the other name.)
+                bool reached = !w.done;
+                for (int c = 0; c < 3 && reached; ++c) {
+                    reached = w.s[c] <= t.thi[c] + margin[c] && w.s[c] + P[c] - 1 >= t.tlo[c] - margin[c];
+                }
+                if (reached) {
+                    required[static_cast<size_t>(u)] = 1;
+                }
+            }
+        }
+    };
+
+    // While the AI runs one tile (its own thread, one Run at a time), the
+    // tile before it is absorbed and the next one's input is filled. The next
+    // tile is chosen from the tiles absorbed so far, so the choice never
+    // depends on timing; counts are integers, so the order does not matter.
+    std::vector<float> inBuf[2], outBuf[2];
+    for (int b = 0; b < 2; ++b) {
+        inBuf[b].resize(pv);
+        outBuf[b].resize(pv * static_cast<size_t>(C));
+    }
+    int reported = 0;
+    bool stop = false;
+    auto tick = [&]() {
+        ++reported;
+        if (progress && !progress(std::min(1.0, static_cast<double>(reported) / static_cast<double>(nT)),
+                                  "AI localisation, tile " + std::to_string(reported) + " of " +
+                                      std::to_string(nT))) {
+            stop = true;
+        }
+    };
+    auto nextInput = [&](int b) -> int {
+        while (!stop) {
+            const int t = pickNext();
+            if (t < 0) {
+                return -1;
+            }
+            tiles[static_cast<size_t>(t)].done = true;
+            if (fillTileInput(mi, g, R, tiles[static_cast<size_t>(t)].s, inBuf[b].data())) {
+                return t;
+            }
+            tick();
+        }
+        return -1;
+    };
+    int buf = 0, prev = -1;
+    int cur = nextInput(buf);
+    while (!stop) {
+        if (cur < 0) {
+            // Nothing running: absorb the last tile; its teeth may ask for more.
+            if (prev < 0) {
+                break;
+            }
+            absorb(tiles[static_cast<size_t>(prev)], outBuf[1 - buf].data());
+            prev = -1;
+            tick();
+            cur = nextInput(buf);
+            continue;
+        }
+        const int b = buf;
+        std::string runErr;
+        std::future<bool> run = std::async(std::launch::async, [this, b, cancel, &inBuf, &outBuf, &runErr]() {
+            return m->runTile(inBuf[b].data(), outBuf[b].data(), cancel, &runErr);
+        });
+        ++out.tilesRun;
+        if (prev >= 0) {
+            absorb(tiles[static_cast<size_t>(prev)], outBuf[1 - b].data());
+            tick();
+        }
+        const int next = nextInput(1 - b);
+        if (!run.get()) {
+            *error = runErr;
+            return false;
+        }
+        prev = cur;
+        cur = next;
+        buf = 1 - b;
+    }
+    if (stop) {
+        *error = "Cancelled.";
+        return false;
     }
     return true;
 }

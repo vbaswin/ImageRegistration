@@ -80,6 +80,16 @@ struct LocalisationResult {
     double scale = 2.0;
     int n[3] = {0, 0, 0};
     std::vector<uint32_t> counts[5];
+    int tilesRun = 0;    // tiles the AI ran (all-air ones are skipped)
+    int tilesTotal = 0;  // tiles of the whole-scan grid
+};
+
+// Which tiles the locating pass runs (CrownTopParams::locate*).
+struct LocateOptions {
+    bool grow = true;
+    double growMarginMm = 20.0;
+    double seedMm3 = 1000.0;
+    double brightShare = 0.25;
 };
 
 class DentalSegmenter {
@@ -123,8 +133,9 @@ class DentalSegmenter {
     bool computeTiles(const CbctVolume& vol, const CanonicalGrid& grid, const std::vector<std::array<int, 3>>& tiles,
                       BoxLogits& out, const Progress& progress, const std::atomic<bool>* cancel,
                       std::string* error);
-    bool localise(const CbctVolume& vol, const CanonicalGrid& mainGrid, double scale, LocalisationResult& out,
-                  const Progress& progress, const std::atomic<bool>* cancel, std::string* error);
+    bool localise(const CbctVolume& vol, const CanonicalGrid& mainGrid, double scale, const LocateOptions& opt,
+                  LocalisationResult& out, const Progress& progress, const std::atomic<bool>* cancel,
+                  std::string* error);
 
    private:
     bool runTodo(const CbctVolume& vol, const CanonicalGrid& g, const std::vector<std::array<int, 3>>& todo,

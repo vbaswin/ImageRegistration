@@ -59,6 +59,19 @@ struct CrownTopParams {
     double locateScale = 2.0;
     double locateFallbackScale = 1.25;
 
+    // Which locating tiles run (2026-11-27, kept only if the bench matches
+    // the full pass). Tiles are tried brightest first until locateSeedMm3 of
+    // teeth is found; after that only tiles that teeth come within
+    // locateGrowMarginMm of, or that are at least locateBrightShare as bright
+    // as the brightest tile with teeth, run. Labels in the tiles that run are
+    // identical; only teeth labels far from all the others are left out.
+    // Less teeth than the seed in the bright tiles: every tile runs, as before.
+    // false: every tile runs (the pass before 2026-11-27).
+    bool locateGrow = true;
+    double locateGrowMarginMm = 20.0;
+    double locateSeedMm3 = 1000.0;
+    double locateBrightShare = 0.25;
+
     // Full-resolution crown tiles: one row centred on the teeth's median
     // height, covering the box of all teeth plus this margin.
     double boxMarginMm = 10.0;

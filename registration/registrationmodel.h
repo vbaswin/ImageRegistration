@@ -29,12 +29,42 @@ class RegistrationModel : public QObject {
 public:
     explicit RegistrationModel(QObject *parent = nullptr);
 
+    // What the Stage 3 crop found, so the caller can say why a registration is
+    // suspect instead of quietly registering against gingiva.
+    struct CrownCropReport {
+        std::string method;          // which crop actually ran
+        std::string summary;         // one line: what it found
+        int basins = 0;              // legacy: candidate regions above the gum
+        int crowns = 0;              // legacy: of those, accepted as teeth
+        double footprintMm2 = 0.0;   // legacy: occlusal area of those crowns
+        double crownAreaMm2 = 0.0;   // classical: crown surface area
+        int cuspTips = 0;            // classical/off: tips on the occlusal plane
+        int inputPoints = 0;
+        int keptPoints = 0;
+        bool plausible = false;      // passed the sanity gates
+        bool fellBack = false;       // classical failed; legacy ran instead
+    };
+
+    // Stage 3 on its own: the STL crown crop and its trim to the crown tops.
+    // It reads only the STL and settings.crownCrop / settings.crowns, so the
+    // engine runs it on its own thread while the AI runs on the scan.
+    struct PreparedSource {
+        pcl::PointCloud<pcl::PointXYZ>::Ptr cloud;
+        double occlusalUp[3] = {0.0, 0.0, 0.0};  // the STL's own, 0 if not levelled
+        CrownCropReport report;
+    };
+    PreparedSource prepareSource(vtkSmartPointer<vtkPolyData> sourceStl,
+                                 const ImageRegistration::RegistrationSettings& settings);
+
+    // `prepared`: Stage 3 already done by prepareSource (same settings);
+    // nullptr runs it here.
     ImageRegistration::RegistrationResult computeTransform(
         vtkSmartPointer<vtkPolyData> sourceStl,
         vtkSmartPointer<vtkPolyData> targetTeeth,
         vtkSmartPointer<vtkPolyData> targetEntireJaw,
         bool teethFromLabels,
-        const ImageRegistration::RegistrationSettings& settings);
+        const ImageRegistration::RegistrationSettings& settings,
+        const PreparedSource* prepared = nullptr);
 
     void saveDiagnosticCrop(vtkSmartPointer<vtkPolyData> inputStl,
                             const QString& outputPath);
@@ -54,22 +84,6 @@ public:
     QString m_diagnosticsDirectory;
 
     QString buildDiagnosticPath(const QString& fileName) const;
-
-    // What the Stage 3 crop found, so the caller can say why a registration is
-    // suspect instead of quietly registering against gingiva.
-    struct CrownCropReport {
-        std::string method;          // which crop actually ran
-        std::string summary;         // one line: what it found
-        int basins = 0;              // legacy: candidate regions above the gum
-        int crowns = 0;              // legacy: of those, accepted as teeth
-        double footprintMm2 = 0.0;   // legacy: occlusal area of those crowns
-        double crownAreaMm2 = 0.0;   // classical: crown surface area
-        int cuspTips = 0;            // classical/off: tips on the occlusal plane
-        int inputPoints = 0;
-        int keptPoints = 0;
-        bool plausible = false;      // passed the sanity gates
-        bool fellBack = false;       // classical failed; legacy ran instead
-    };
 
     // Stage 3. Dispatches on params.method: Classical (StlCrownSegmenter, with
     // the legacy crop as its fallback), Legacy, or Off (the STL as loaded; only

@@ -986,11 +986,49 @@ static pcl::PointCloud<pcl::PointXYZ>::Ptr keepCrownTops(
     return out;
 }
 
+RegistrationModel::PreparedSource RegistrationModel::prepareSource(
+    vtkSmartPointer<vtkPolyData> sourceStl,
+    const ImageRegistration::RegistrationSettings& settings) {
+    PreparedSource out;
+    vtkSmartPointer<vtkPolyData> croppedSourceMesh =
+        cropStlInVtk(sourceStl, settings.crownCrop, out.occlusalUp, &out.report);
+    qDebug().noquote() << "Stage 3 STL crop [" +
+                              QString::fromStdString(out.report.method) + "]:"
+                       << QString::fromStdString(out.report.summary);
+
+    out.cloud = convertVtkToPcl(croppedSourceMesh);
+    saveDiagnosticPointCloud(buildDiagnosticPath("new_cropped_source.ply").toStdString(),
+                             *out.cloud);
+
+    // The same part of each crown as the CBCT crown tops: the top
+    // crownDepthMm under the local cusp envelope, along the STL's own
+    // occlusal-up. Skipped when the levelling found no axis.
+    if (settings.crowns.trimStlToCrownTops && !out.cloud->points.empty()) {
+        const size_t before = out.cloud->size();
+        pcl::PointCloud<pcl::PointXYZ>::Ptr trimmed = keepCrownTops(
+            *out.cloud, out.occlusalUp, settings.crowns.crownDepthMm,
+            settings.crowns.topRadiusMm);
+        if (trimmed->size() >= 100 && trimmed->size() < before) {
+            out.cloud = trimmed;
+            out.report.summary += "; trimmed to the top " +
+                                  std::to_string(static_cast<int>(settings.crowns.crownDepthMm)) +
+                                  " mm: " + std::to_string(out.cloud->size()) + " of " +
+                                  std::to_string(before) + " points";
+            saveDiagnosticPointCloud(buildDiagnosticPath("trimmed_source.ply").toStdString(),
+                                     *out.cloud);
+        }
+        qDebug() << "Stage 3: STL crowns trimmed to the crown tops:" << static_cast<int>(before)
+                 << "->" << static_cast<int>(out.cloud->size());
+    }
+    return out;
+}
+
 ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     vtkSmartPointer<vtkPolyData> sourceStl,
     vtkSmartPointer<vtkPolyData> targetTeeth,
     vtkSmartPointer<vtkPolyData> targetEntireJaw, bool teethFromLabels,
-    const ImageRegistration::RegistrationSettings& settings) {
+    const ImageRegistration::RegistrationSettings& settings,
+    const PreparedSource* prepared) {
     ImageRegistration::RegistrationResult result;
     result.transformMatrix->Identity();
 
@@ -1047,41 +1085,13 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
 
     // ---------- Stage 3: source crop ----------
     qDebug() << "Stage 3: STL crop" << stepTimer.restart();
-    double stlOcclusalUp[3] = {0.0, 0.0, 0.0};
-    CrownCropReport crownReport;
-    vtkSmartPointer<vtkPolyData> croppedSourceMesh =
-        cropStlInVtk(sourceStl, settings.crownCrop, stlOcclusalUp, &crownReport);
-    qDebug().noquote() << "Stage 3 STL crop [" +
-                              QString::fromStdString(crownReport.method) + "]:"
-                       << QString::fromStdString(crownReport.summary);
+    const PreparedSource own = prepared != nullptr ? PreparedSource() : prepareSource(sourceStl, settings);
+    const PreparedSource& ps = prepared != nullptr ? *prepared : own;
+    pcl::PointCloud<pcl::PointXYZ>::Ptr croppedSource = ps.cloud;
+    const double* stlOcclusalUp = ps.occlusalUp;
+    const CrownCropReport& crownReport = ps.report;
 
-    pcl::PointCloud<pcl::PointXYZ>::Ptr croppedSource =
-        convertVtkToPcl(croppedSourceMesh);
-    saveDiagnosticPointCloud(diagnosticPath("new_cropped_source.ply"),
-                             *croppedSource);
-
-    // The same part of each crown as the CBCT crown tops: the top
-    // crownDepthMm under the local cusp envelope, along the STL's own
-    // occlusal-up. Skipped when the levelling found no axis.
-    if (settings.crowns.trimStlToCrownTops && !croppedSource->points.empty()) {
-        const size_t before = croppedSource->size();
-        pcl::PointCloud<pcl::PointXYZ>::Ptr trimmed = keepCrownTops(
-            *croppedSource, stlOcclusalUp, settings.crowns.crownDepthMm,
-            settings.crowns.topRadiusMm);
-        if (trimmed->size() >= 100 && trimmed->size() < before) {
-            croppedSource = trimmed;
-            crownReport.summary += "; trimmed to the top " +
-                                   std::to_string(static_cast<int>(settings.crowns.crownDepthMm)) +
-                                   " mm: " + std::to_string(croppedSource->size()) + " of " +
-                                   std::to_string(before) + " points";
-            saveDiagnosticPointCloud(diagnosticPath("trimmed_source.ply"),
-                                     *croppedSource);
-        }
-        qDebug() << "Stage 3: STL crowns trimmed to the crown tops:" << static_cast<int>(before)
-                 << "->" << static_cast<int>(croppedSource->size());
-    }
-
-    if (croppedSource->points.empty()) {
+    if (!croppedSource || croppedSource->points.empty()) {
         result.message = "STL crop produced no points.";
         return result;
     }
@@ -1185,14 +1195,25 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     float bestScore = std::numeric_limits<float>::max();
     float bestWithin = 0.0f;
     QString bestName = "teaser";
+    // The starts are independent (each has its own ICP and KD-trees and only
+    // reads the shared clouds), so they run in parallel; the winner is then
+    // picked in start order, exactly as the serial loop did: same pose.
+    const int nStarts = static_cast<int>(starts.size());
+    std::vector<Eigen::Matrix4f> refinedAll(starts.size());
+    std::vector<float> scoreAll(starts.size()), withinAll(starts.size(), 0.0f);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int s = 0; s < nStarts; ++s) {
+        refinedAll[static_cast<size_t>(s)] = starts[static_cast<size_t>(s)];
+        scoreAll[static_cast<size_t>(s)] =
+            refineAndScore(sourceStart, targetStart, starts[static_cast<size_t>(s)],
+                           refinedAll[static_cast<size_t>(s)], withinAll[static_cast<size_t>(s)]);
+    }
     for (size_t s = 0; s < starts.size(); ++s) {
-        Eigen::Matrix4f refined = starts[s];
-        float within = 0.0f;
-        const float score = refineAndScore(sourceStart, targetStart, starts[s], refined, within);
+        const float score = scoreAll[s], within = withinAll[s];
         if (score < bestScore - 1e-4f || (std::fabs(score - bestScore) <= 1e-4f && within > bestWithin)) {
             bestScore = score;
             bestWithin = within;
-            bestPose = refined;
+            bestPose = refinedAll[s];
             bestName = startNames[s];
         }
     }

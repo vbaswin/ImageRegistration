@@ -143,8 +143,14 @@ int runBench(const QStringList &args)
         if (voxel > 0.0) {
             s.teaserVoxelMm = voxel;
         }
+        // Locating pass: tiles grown from the teeth (default) or every tile.
+        const QJsonValue grow = c.contains("locate_grow") ? c.value("locate_grow") : root.value("locate_grow");
+        if (grow.isBool()) {
+            s.crowns.locateGrow = grow.toBool();
+        }
         r["crown_depth_mm"] = s.crowns.crownDepthMm;
         r["teaser_voxel_mm"] = s.teaserVoxelMm;
+        r["locate_grow"] = s.crowns.locateGrow;
         const ImageRegistration::RegistrationResult res = engine.registerStlToImage(input, s);
 
         r["success"] = res.success;

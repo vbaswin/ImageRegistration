@@ -3,12 +3,13 @@ QT += core gui widgets opengl openglwidgets concurrent
 CONFIG += c++17
 CONFIG += release force_debug_info
 
-# This test app keeps /Od (no optimisation). VTPS builds the module optimised;
-# with /fp:precise the results are the same, only faster.
-QMAKE_CFLAGS_RELEASE_WITH_DEBUGINFO     -= -O2 /O2 -O1 /O1 -Zi /Zi
-QMAKE_CXXFLAGS_RELEASE_WITH_DEBUGINFO   -= -O2 /O2 -O1 /O1 -Zi /Zi
-QMAKE_CFLAGS_RELEASE_WITH_DEBUGINFO     += /Z7 /FS
-QMAKE_CXXFLAGS_RELEASE_WITH_DEBUGINFO   += /Od /Z7 /FS
+# Optimised (/O2) like VTPS, so the timings here are the real ones (user
+# decision 2026-11-27; it was /Od before). With /fp:precise the results are
+# the same as /Od, only faster. Debug info stays (/Z7).
+QMAKE_CFLAGS_RELEASE_WITH_DEBUGINFO     -= -O1 /O1 -Od /Od -Zi /Zi
+QMAKE_CXXFLAGS_RELEASE_WITH_DEBUGINFO   -= -O1 /O1 -Od /Od -Zi /Zi
+QMAKE_CFLAGS_RELEASE_WITH_DEBUGINFO     += /O2 /Z7 /FS
+QMAKE_CXXFLAGS_RELEASE_WITH_DEBUGINFO   += /O2 /Z7 /FS
 QMAKE_LFLAGS_RELEASE                    += /DEBUG
 win32-msvc*: QMAKE_CXXFLAGS += /openmp /bigobj /fp:precise
 

@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <sstream>
 #include <utility>
@@ -66,6 +68,12 @@ void writePly(const std::filesystem::path& file, const std::vector<V3>& pts) {
     }
 }
 
+// The STL's own work, done on a second thread while the AI runs.
+struct StlPrep {
+    RegistrationModel::PreparedSource source;
+    double seconds = 0.0;
+};
+
 }  // namespace
 
 struct DentalRegistrationEngine::Impl {
@@ -93,13 +101,18 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
     const std::string jawName = upperJaw ? "upper" : "lower";
     std::vector<std::string> reasons;
     std::vector<V3> diagShell, diagSurface;
+    // Set by the STL thread when the STL fails its check (see 0b). Declared
+    // before stlTask, whose destructor waits for that thread.
+    std::string stlError;
+    std::atomic<bool> stlFailed{false};
+    std::future<StlPrep> stlTask;
 
     auto cancelled = [&]() { return input.cancel != nullptr && input.cancel->load(); };
     auto report = [&](double f, const std::string& s) {
         if (input.progress) {
             input.progress(std::clamp(f, 0.0, 1.0), s);
         }
-        return !cancelled();
+        return !cancelled() && !stlFailed.load();
     };
     auto stage = [&](const char* name) {
         const double t = now();
@@ -152,7 +165,8 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
     };
     auto fail = [&](const std::string& msg) {
         res.success = false;
-        res.message = msg;
+        // A failed STL check stops the AI as "Cancelled."; say why instead.
+        res.message = stlFailed.load() ? stlError : msg;
         res.timings.emplace_back("total", now() - t0);
         writeDiagnostics();
         return res;
@@ -182,14 +196,33 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                 return fail("The STL is " + fixed(extent, 0) +
                             " mm across, but a dental arch is 15-150 mm. Check that it is in millimetres.");
             }
-            // Levelling only (no segmentation): the full crop runs in the matching.
+        }
+        // The STL's own work - the one-arch check (levelling only), then the
+        // crown crop and its trim - reads nothing of the scan, so it runs on
+        // its own thread while the volume and the AI run here. A failed check
+        // stops the AI at its next tile: report() turns false and fail() gives
+        // the STL's message.
+        stlTask = std::async(std::launch::async, [&]() {
+            StlPrep p;
+            const double ts = now();
             const StlCrownSegmenter::Result lv =
                 StlCrownSegmenter::run(input.sourceStl, settings.crownCrop.classical, false);
             if (lv.bothArches) {
-                return fail("The STL seems to hold both arches (" + fixed(100.0 * lv.downFacingShare, 0) +
-                            "% of its tooth surface faces down). Load one arch.");
+                stlError = "The STL seems to hold both arches (" + fixed(100.0 * lv.downFacingShare, 0) +
+                           "% of its tooth surface faces down). Load one arch.";
+                stlFailed = true;
+                return p;
             }
-        }
+            RegistrationSettings s = settings;
+            if (settings.stlAsLoaded) {
+                s.crownCrop.method = RegistrationSettings::CrownCrop::Method::Off;
+            }
+            RegistrationModel model;
+            model.configureDiagnostics(s.enableDiagnostics, QString::fromStdString(s.diagnosticsDirectory));
+            p.source = model.prepareSource(input.sourceStl, s);
+            p.seconds = now() - ts;
+            return p;
+        });
         stage("stl-check");
         if (!report(0.01, "Reading the volume")) {
             return fail("Cancelled.");
@@ -241,7 +274,7 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
             vtkDataArray* sc = input.targetImage->GetPointData()->GetScalars();
             k << static_cast<const void*>(input.targetImage->GetScalarPointer()) << '|'
               << (sc ? sc->GetMTime() : 0) << '|' << vol.dims()[0] << 'x' << vol.dims()[1] << 'x' << vol.dims()[2]
-              << '|' << res.modelHash << '|' << std::setprecision(10);
+              << '|' << res.modelHash << '|' << (cp.locateGrow ? "grow" : "all") << '|' << std::setprecision(10);
             for (double e : i2l16) {
                 k << e << ',';
             }
@@ -290,8 +323,13 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
             const LabelStats st = statsOf(lr);
             return st.mm3[upT] + st.mm3[loT];
         };
+        LocateOptions lopt;
+        lopt.grow = cp.locateGrow;
+        lopt.growMarginMm = cp.locateGrowMarginMm;
+        lopt.seedMm3 = cp.locateSeedMm3;
+        lopt.brightShare = cp.locateBrightShare;
         auto locate = [&](double scale, LocalisationResult& lr) {
-            return m->seg.localise(vol, grid, scale, lr,
+            return m->seg.localise(vol, grid, scale, lopt, lr,
                                    [&](double f, const std::string& s) { return report(0.05 + 0.25 * f, s); },
                                    input.cancel, &err);
         };
@@ -520,7 +558,9 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                 std::ostringstream s;
                 s << std::fixed << std::setprecision(1) << "Coarse AI pass at " << m->loc.scale
                   << "x (cm3): upper skull " << st.mm3[mi.labelUpperSkull] / 1000.0 << ", mandible "
-                  << st.mm3[mi.labelMandible] / 1000.0 << ", teeth " << (st.mm3[upT] + st.mm3[loT]) / 1000.0 << "\n";
+                  << st.mm3[mi.labelMandible] / 1000.0 << ", teeth " << (st.mm3[upT] + st.mm3[loT]) / 1000.0
+                  << "; " << m->loc.tilesRun << " of " << m->loc.tilesTotal << " tiles run"
+                  << (cp.locateGrow ? " (grown from the teeth)" : " (all)") << "\n";
                 res.aiSummary += s.str();
             }
             // One jaw or two is decided on the full-resolution crown tiles
@@ -603,6 +643,12 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
         if (!report(0.74, "Matching the crowns (TEASER++, ICP)")) {
             return fail("Cancelled.");
         }
+        // The STL crop from its own thread, normally finished long before.
+        const StlPrep prep = stlTask.get();
+        if (stlFailed.load()) {
+            return fail(stlError);
+        }
+        res.timings.emplace_back("stl-prep (parallel)", prep.seconds);
         RegistrationSettings eff = settings;
         eff.occlusalUpWorld[0] = crowns.upLps.x;
         eff.occlusalUpWorld[1] = crowns.upLps.y;
@@ -612,7 +658,8 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
         }
         RegistrationModel model;
         model.configureDiagnostics(eff.enableDiagnostics, QString::fromStdString(eff.diagnosticsDirectory));
-        const RegistrationResult r = model.computeTransform(input.sourceStl, target, target, true, eff);
+        const RegistrationResult r =
+            model.computeTransform(input.sourceStl, target, target, true, eff, &prep.source);
         stage("teaser-icp");
         res.stlCropMethod = r.stlCropMethod;
         res.stlCropSummary = r.stlCropSummary;

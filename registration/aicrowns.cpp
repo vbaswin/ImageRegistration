@@ -13,6 +13,8 @@
 #include <sstream>
 #include <utility>
 
+#include <Eigen/Dense>
+
 #include "cbctvolume.h"
 #include "volumeops.h"
 
@@ -65,6 +67,25 @@ bool AiCrowns::onCrownTop(const V3& lps) const {
     const float d = dShell2[i];
     if (d > static_cast<float>(shellMm * shellMm)) {
         return false;
+    }
+    // Exactly the band the STL is trimmed to: at most depthMaxMm below the
+    // local top along the occlusal normal (a little above it is fine: the
+    // scan's surface can sit just outside the AI's tooth voxels).
+    if (!envelope.empty()) {
+        const V3 dd = lps - frameOrigin;
+        const int a = static_cast<int>(std::floor((rm::dot(dd, frameE1) - envU0) / envCell));
+        const int b = static_cast<int>(std::floor((rm::dot(dd, frameE2) - envV0) / envCell));
+        if (a < 0 || a >= envNu || b < 0 || b >= envNv) {
+            return false;
+        }
+        const float top = envelope[static_cast<size_t>(b) * static_cast<size_t>(envNu) + static_cast<size_t>(a)];
+        if (top < -1e29f) {
+            return false;
+        }
+        const double depth = static_cast<double>(top) - rm::dot(dd, upLps);
+        if (depth > depthMaxMm || depth < -1.5) {
+            return false;
+        }
     }
     return dOther2.empty() || d < dOther2[i];
 }
@@ -206,43 +227,60 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
             out.notes.push_back("Too little of the jaw's own bone next to the teeth; occlusal-up is the patient axis.");
         }
     }
-    out.upLps = up;
-    out.upFromPriorDeg = angleDeg(up, L.upPrior);
-
-    // ---- 4. Crown top: within crownDepthMm of the local top ----
-    const V3 helper = std::fabs(up.x) < 0.9 ? V3(1.0, 0.0, 0.0) : V3(0.0, 1.0, 0.0);
-    const V3 e1 = rm::normalized(rm::cross(up, helper));
-    const V3 e2 = rm::cross(up, e1);
-    std::vector<double> pu(tv.size()), pv(tv.size()), ph(tv.size());
-    double umin = 1e300, umax = -1e300, vmin = 1e300, vmax = -1e300;
-    {
-        const V3 c0 = lpsOf(tv[0]);
+    // ---- 4. Crown top: within crownDepthMm of the local top, along the
+    //         occlusal-plane normal ----
+    // The roots-to-crowns direction above only starts it. The band is measured
+    // along the normal of the plane through the teeth's top points (cusp tips,
+    // incisal edges), which is how the STL is levelled, so both bands get the
+    // same depth and tilt. With the roots-to-crowns direction (5.4 deg off on
+    // AJAY lower) the CBCT band ran to 13 mm at the front teeth against 7 mm
+    // on the trimmed STL.
+    std::vector<V3> tp(tv.size());
+    V3 origin;
+    for (size_t q = 0; q < tv.size(); ++q) {
+        tp[q] = lpsOf(tv[q]);
+        origin = origin + tp[q];
+    }
+    origin = (1.0 / static_cast<double>(tv.size())) * origin;
+    const double cell = 0.5;  // mm, in the occlusal plane
+    const float kNone = -std::numeric_limits<float>::max();
+    std::vector<double> ph(tv.size());
+    std::vector<size_t> cellOf(tv.size());
+    std::vector<float> env;
+    V3 e1, e2;
+    double u0 = 0.0, v0 = 0.0;
+    int nu = 0, nv = 0;
+    // Heights along `upv` and the local top: the highest tooth point within
+    // topRadiusMm. The grid reaches past the teeth so that the surface points
+    // just outside them still find their local top.
+    auto envelope = [&](const V3& upv) {
+        const V3 helper = std::fabs(upv.x) < 0.9 ? V3(1.0, 0.0, 0.0) : V3(0.0, 1.0, 0.0);
+        e1 = rm::normalized(rm::cross(upv, helper));
+        e2 = rm::cross(upv, e1);
+        std::vector<double> pu(tv.size()), pv(tv.size());
+        double umin = 1e300, umax = -1e300, vmin = 1e300, vmax = -1e300;
         for (size_t q = 0; q < tv.size(); ++q) {
-            const V3 d = lpsOf(tv[q]) - c0;
+            const V3 d = tp[q] - origin;
             pu[q] = rm::dot(d, e1);
             pv[q] = rm::dot(d, e2);
-            ph[q] = rm::dot(d, up);
+            ph[q] = rm::dot(d, upv);
             umin = std::min(umin, pu[q]);
             umax = std::max(umax, pu[q]);
             vmin = std::min(vmin, pv[q]);
             vmax = std::max(vmax, pv[q]);
         }
-    }
-    const double cell = 0.5;  // mm, in the occlusal plane
-    const int nu = static_cast<int>(std::floor((umax - umin) / cell)) + 1;
-    const int nv = static_cast<int>(std::floor((vmax - vmin) / cell)) + 1;
-    const float kNone = -std::numeric_limits<float>::max();
-    std::vector<float> top(static_cast<size_t>(nu) * static_cast<size_t>(nv), kNone);
-    std::vector<size_t> cellOf(tv.size());
-    for (size_t q = 0; q < tv.size(); ++q) {
-        const int a = std::clamp(static_cast<int>(std::floor((pu[q] - umin) / cell)), 0, nu - 1);
-        const int b = std::clamp(static_cast<int>(std::floor((pv[q] - vmin) / cell)), 0, nv - 1);
-        cellOf[q] = static_cast<size_t>(b) * static_cast<size_t>(nu) + static_cast<size_t>(a);
-        top[cellOf[q]] = std::max(top[cellOf[q]], static_cast<float>(ph[q]));
-    }
-    // The local top: the highest tooth point within topRadiusMm.
-    std::vector<float> env(top.size(), kNone);
-    {
+        const double pad = p.topRadiusMm + 1.0;
+        u0 = umin - pad;
+        v0 = vmin - pad;
+        nu = static_cast<int>(std::floor((umax + pad - u0) / cell)) + 1;
+        nv = static_cast<int>(std::floor((vmax + pad - v0) / cell)) + 1;
+        std::vector<float> top(static_cast<size_t>(nu) * static_cast<size_t>(nv), kNone);
+        for (size_t q = 0; q < tv.size(); ++q) {
+            const int a = std::clamp(static_cast<int>(std::floor((pu[q] - u0) / cell)), 0, nu - 1);
+            const int b = std::clamp(static_cast<int>(std::floor((pv[q] - v0) / cell)), 0, nv - 1);
+            cellOf[q] = static_cast<size_t>(b) * static_cast<size_t>(nu) + static_cast<size_t>(a);
+            top[cellOf[q]] = std::max(top[cellOf[q]], static_cast<float>(ph[q]));
+        }
         const int R = static_cast<int>(std::ceil(p.topRadiusMm / cell));
         std::vector<std::pair<int, int>> off;
         for (int db = -R; db <= R; ++db) {
@@ -253,7 +291,7 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
             }
         }
         const int nOff = static_cast<int>(off.size());
-#pragma omp parallel for schedule(static)
+        env.assign(top.size(), kNone);
         for (int b = 0; b < nv; ++b) {
             for (int a = 0; a < nu; ++a) {
                 float m = kNone;
@@ -267,7 +305,59 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
                 env[static_cast<size_t>(b) * static_cast<size_t>(nu) + static_cast<size_t>(a)] = m;
             }
         }
+    };
+    V3 occ = up;
+    envelope(occ);
+    for (int it = 0; it < 2; ++it) {
+        // The plane through the points within 0.5 mm of their local top.
+        V3 mean;
+        double cnt = 0.0;
+        for (size_t q = 0; q < tv.size(); ++q) {
+            if (ph[q] >= static_cast<double>(env[cellOf[q]]) - 0.5) {
+                mean = mean + tp[q];
+                cnt += 1.0;
+            }
+        }
+        if (cnt < 50.0) {
+            break;
+        }
+        mean = (1.0 / cnt) * mean;
+        Eigen::Matrix3d C = Eigen::Matrix3d::Zero();
+        for (size_t q = 0; q < tv.size(); ++q) {
+            if (ph[q] >= static_cast<double>(env[cellOf[q]]) - 0.5) {
+                const V3 d = tp[q] - mean;
+                const Eigen::Vector3d e(d.x, d.y, d.z);
+                C += e * e.transpose();
+            }
+        }
+        const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(C);
+        V3 nrm(es.eigenvectors()(0, 0), es.eigenvectors()(1, 0), es.eigenvectors()(2, 0));
+        if (rm::dot(nrm, occ) < 0.0) {
+            nrm = -nrm;
+        }
+        nrm = rm::normalized(nrm);
+        if (angleDeg(nrm, up) > 30.0) {
+            out.notes.push_back("The plane through the crown tops is " + fixed(angleDeg(nrm, up), 0) +
+                                " deg from the roots-to-crowns direction; the latter is kept.");
+            break;
+        }
+        occ = nrm;
+        envelope(occ);
     }
+    out.upLps = occ;
+    out.upFromPriorDeg = angleDeg(occ, L.upPrior);
+    out.planeFromRootsDeg = angleDeg(occ, up);
+    out.frameOrigin = origin;
+    out.frameE1 = e1;
+    out.frameE2 = e2;
+    out.envU0 = u0;
+    out.envV0 = v0;
+    out.envCell = cell;
+    out.envNu = nu;
+    out.envNv = nv;
+    out.envelope = env;
+    out.depthMaxMm = p.crownDepthMm;
+
     std::vector<uint8_t> CT(N, 0);
     size_t nCT = 0;
     for (size_t q = 0; q < tv.size(); ++q) {
@@ -378,7 +468,8 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
     s << std::fixed << std::setprecision(0) << "Crowns (" << L.jawName
       << (L.bothToothLabels ? ", one-jaw scan: both tooth labels" : "") << "): teeth " << out.teethMm3
       << " mm3, crown tops " << out.crownTopMm3 << " mm3 (top " << std::setprecision(1) << p.crownDepthMm
-      << " mm), occlusal-up " << out.upFromPriorDeg << " deg from the patient axis; surface level "
+      << " mm), occlusal plane normal " << out.upFromPriorDeg << " deg from the patient axis (" << out.planeFromRootsDeg
+      << " deg from roots-to-crowns); surface level "
       << std::setprecision(0) << out.level << " (stored values: crowns " << out.insideValue << ", outside "
       << out.outsideValue << ")";
     out.notes.push_back(s.str());

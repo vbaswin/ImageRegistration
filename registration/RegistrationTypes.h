@@ -65,10 +65,13 @@ struct CrownTopParams {
 
     // Crown top: tooth voxels within crownDepthMm below the local top, which
     // is the highest tooth point within topRadiusMm in the occlusal plane.
-    // Clinical crowns stand 6-10 mm above the gum. User's choice, 6 mm (more
-    // of each crown). AJAY lower, CBCT crown points to the STL at the best fit:
+    // Clinical crowns stand 6-10 mm above the gum; deeper the CBCT shows tooth
+    // where the STL shows gum. Chosen by the bench (8 ground-truth jaws, plan
+    // "TEASER++ inputs"): every jaw fits best at 5 mm, residuals grow with
+    // depth (e.g. ansh lower 0.57 / 0.73 / 0.92 mm at 5 / 6 / 7 mm), and bashir
+    // lower drifts 3-4 degrees at 6-7 mm. AJAY lower, CBCT points to the STL:
     //   5 mm: median 0.56, 10% > 1.5 mm;  6 mm: 0.60, 13%;  7 mm: 0.67, 19%;  8 mm: 0.75, 24%.
-    double crownDepthMm = 6.0;
+    double crownDepthMm = 5.0;
     double topRadiusMm = 2.5;
 
     // Trim the STL crown crop by the same rule (top crownDepthMm under its own

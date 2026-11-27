@@ -48,8 +48,11 @@ struct AiCrowns {
 
     double teethMm3 = 0.0;        // the chosen teeth after the island clean-up
     double crownTopMm3 = 0.0;
-    rm::V3 upLps{0.0, 0.0, 1.0};  // gums -> crowns, unit, LPS
-    double upFromPriorDeg = 0.0;
+    // Gums -> crowns, unit, LPS: the normal of the plane through the teeth's
+    // top points (cusp tips, incisal edges), as the STL is levelled.
+    rm::V3 upLps{0.0, 0.0, 1.0};
+    double upFromPriorDeg = 0.0;     // from the patient axis
+    double planeFromRootsDeg = 0.0;  // from the roots-to-crowns direction
     // Crown-top voxels on the box faces -x, +x, -y, +y, -z, +z (canonical):
     // the box should grow there.
     bool touches[6] = {false, false, false, false, false, false};
@@ -64,7 +67,8 @@ struct AiCrowns {
     rm::V3 bbMin, bbMax;  // LPS bounds of the crown top
 
     // True when an outer-surface point (LPS) lies on these crown tops: within
-    // shellMm of their surface and nearer to it than to the other jaw's teeth.
+    // shellMm of their surface, nearer to it than to the other jaw's teeth,
+    // and at most depthMaxMm below the local top (the STL trim's rule).
     bool onCrownTop(const rm::V3& lps) const;
 
     // Lookup tables on the AI box (canonical grid).
@@ -73,6 +77,12 @@ struct AiCrowns {
     double shellMm = 1.0;
     std::vector<float> dShell2;  // mm^2 to the crown-top surface
     std::vector<float> dOther2;  // mm^2 to the other jaw's teeth; empty = none
+    // Occlusal frame and local-top heights, for the exact depth check.
+    rm::V3 frameOrigin, frameE1, frameE2;
+    double envU0 = 0.0, envV0 = 0.0, envCell = 0.5;
+    int envNu = 0, envNv = 0;
+    std::vector<float> envelope;
+    double depthMaxMm = 5.0;
 };
 
 AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const BoxLogits& box, const ModelInfo& mi,

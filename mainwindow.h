@@ -13,6 +13,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QGroupBox>
 #include <QLabel>
 #include <QMainWindow>
@@ -83,8 +84,9 @@ public slots:
     void applySuggestedRangeShift();
     void updateRmsDisplay(const ImageRegistration::RmsResult& result);
     void showRmsMessage(const QString& text);
+    // elapsedSec: Auto Register click -> STL drawn with its transform.
     void updateAutoAccuracyDisplay(
-        const ImageRegistration::RegistrationResult& result);
+        const ImageRegistration::RegistrationResult& result, double elapsedSec);
     void showAutoAccuracyMessage(const QString& text);
     void updateControlsEnabled();
 
@@ -107,6 +109,9 @@ public slots:
     QLabel* m_progressLabel = nullptr;
     QPushButton* m_cancelBtn = nullptr;
     QPushButton *m_autoRegisterBtn = nullptr;
+    // Started on the Auto Register click, read when the STL is drawn with
+    // its transform: the time the operator waits, shown in the result box.
+    QElapsedTimer m_registerClock;
     QPushButton* m_selectPointsBtn = nullptr;
     QPushButton* m_clearSelectPointsBtn = nullptr;
     QPushButton* m_loadStlBtn = nullptr;

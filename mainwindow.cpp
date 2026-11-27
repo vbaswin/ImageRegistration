@@ -746,29 +746,24 @@ void MainWindow::showAutoAccuracyMessage(const QString& text) {
 }
 
 void MainWindow::updateAutoAccuracyDisplay(
-    const ImageRegistration::RegistrationResult& result) {
+    const ImageRegistration::RegistrationResult& result, double elapsedSec) {
     if (!result.success) {
         showAutoAccuracyMessage("No automatic measure available");
         return;
     }
     const ImageRegistration::RegistrationScores& s = result.scores;
-    double total = 0.0;
-    for (const auto& t : result.timings) {
-        if (t.first == "total") {
-            total = t.second;
-        }
-    }
 
     m_autoValueLabel->setText(QString::number(s.residualP50Mm, 'f', 3) + " mm");
     m_autoDetailLabel->setText(
         QString("median residual | %1% of crown points within 0.5 mm\n"
-                "%2 CBCT crown points, surface level %3 | %4\n%5\n%6 s")
+                "%2 CBCT crown points, surface level %3 | %4\n%5\n"
+                "Time: %6 s (Auto Register to STL placed)")
             .arg(QString::number(s.within05, 'f', 1))
             .arg(s.crownPoints)
             .arg(QString::number(s.surfaceLevel, 'f', 0))
             .arg(QString::fromStdString(result.path))
             .arg(QString::fromStdString(result.device))
-            .arg(QString::number(total, 'f', 1)));
+            .arg(QString::number(elapsedSec, 'f', 2)));
     m_autoDetailLabel->setToolTip(QString::fromStdString(result.stlSummary + "\n" + result.volumeSummary +
                                                          "\n" + result.aiSummary));
 
@@ -881,6 +876,7 @@ void MainWindow::onAutoRegisterClicked(bool checked) {
         QMessageBox::information(this, "Auto Register", "Choose the jaw (upper or lower) first.");
         return;
     }
+    m_registerClock.start();
     setStlRegistrationState(identityMatrix.GetPointer(), false);
     if (!m_regVM->startRegistration(static_cast<ImageRegistration::Jaw>(jaw), m_asLoadedCheck->isChecked())) {
         const QSignalBlocker block(m_autoRegisterBtn);
@@ -935,7 +931,11 @@ void MainWindow::onRegistrationFinished(const ImageRegistration::RegistrationRes
         }
         setStlRegistrationState(identityMatrix.GetPointer(), false);
         showRmsMessage("Registration failed");
-        showAutoAccuracyMessage("Registration failed");
+        showAutoAccuracyMessage(
+            m_registerClock.isValid()
+                ? QString("Registration failed after %1 s")
+                      .arg(QString::number(m_registerClock.elapsed() / 1000.0, 'f', 2))
+                : QString("Registration failed"));
         updateControlsEnabled();
         m_renderWindow->Render();
         if (result.message != "Cancelled.") {
@@ -946,10 +946,14 @@ void MainWindow::onRegistrationFinished(const ImageRegistration::RegistrationRes
 
     m_regVM->acceptResult(result);
     setStlRegistrationState(result.stlToData.GetPointer(), true);
-    updateAutoAccuracyDisplay(result);
+    m_renderWindow->Render();
+    // Auto Register click -> STL drawn with its transform (worker thread,
+    // AI, matching, and applying and drawing the result).
+    const double elapsedSec = m_registerClock.isValid() ? m_registerClock.elapsed() / 1000.0 : total;
+    qDebug().noquote() << "Auto Register to STL placed:" << QString::number(elapsedSec, 'f', 2) << "s";
+    updateAutoAccuracyDisplay(result, elapsedSec);
     updateRmsDisplay(m_regVM->calculateRMS());
     updateControlsEnabled();
-    m_renderWindow->Render();
 
     if (!result.confident) {
         QStringList reasons;

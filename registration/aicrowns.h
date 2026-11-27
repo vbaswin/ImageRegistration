@@ -1,10 +1,12 @@
 #pragma once
 
 // The CBCT half of the matching (AUTO_REGISTRATION_PLAN.md, "Redesign
-// 2026-11-26", steps 3-5):
-//   1. the chosen jaw's teeth from the DentalSegmentator labels on the AI box;
+// 2026-11-26", steps 3-5, and "Segmented inputs"):
+//   1. the chosen jaw's teeth from the DentalSegmentator labels on the AI box:
+//      its own label when both jaws are in the scan, both tooth labels when
+//      only one is (a segmented Mandible/Maxilla export, a crop);
 //   2. their crown tops - tooth voxels within crownDepthMm of the local top
-//      along the occlusal-up direction;
+//      along the normal of the plane through their cusp tips;
 //   3. the scan's own outer surface on those crown tops: the iso-surface at a
 //      level measured on this scan, halfway between the crown tops and the
 //      tissue just outside them. No fixed HU anywhere.
@@ -29,11 +31,10 @@ struct CrownLabels {
     int ownTeeth = 4;
     int otherTeeth = 3;
     int ownBone = 2;
-    // One-jaw scan (masked export): both tooth labels are the chosen jaw's.
-    bool bothToothLabels = false;
     // Gums -> crowns before measuring: +S for the lower jaw, -S for the upper.
     rm::V3 upPrior{0.0, 0.0, 1.0};
     std::string jawName = "lower";
+    std::string otherJawName = "upper";
 };
 
 struct AiCrowns {
@@ -46,13 +47,25 @@ struct AiCrowns {
     double labelMm3[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     double labelS[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
+    // One jaw or two in the crown tiles (CrownTopParams): with one jaw, both
+    // tooth labels are the chosen jaw's teeth. bandOffsetMm: median height of
+    // the all-teeth crown band minus that of the own label's band (NaN when
+    // the own label has no band); boneShare: share of the all-teeth band's top
+    // with AI bone 1-2 mm beyond it.
+    bool oneJaw = false;
+    double bandOffsetMm = 0.0;
+    double boneShare = 0.0;
+    // A one-jaw scan whose teeth point away from the chosen jaw's crown side:
+    // it holds the other jaw (the error says so; no retry helps).
+    bool wrongJaw = false;
+
     double teethMm3 = 0.0;        // the chosen teeth after the island clean-up
     double crownTopMm3 = 0.0;
     // Gums -> crowns, unit, LPS: the normal of the plane through the teeth's
     // top points (cusp tips, incisal edges), as the STL is levelled.
     rm::V3 upLps{0.0, 0.0, 1.0};
     double upFromPriorDeg = 0.0;     // from the patient axis
-    double planeFromRootsDeg = 0.0;  // from the roots-to-crowns direction
+    double rootsFromPriorDeg = 0.0;  // roots-to-crowns (any bone) from the patient axis; NaN if unknown
     // Crown-top voxels on the box faces -x, +x, -y, +y, -z, +z (canonical):
     // the box should grow there.
     bool touches[6] = {false, false, false, false, false, false};

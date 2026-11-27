@@ -1,9 +1,11 @@
 AUTOMATIC STL -> CBCT/CT REGISTRATION - VTPS INTEGRATION GUIDE
 (method: AUTO_REGISTRATION_PLAN.md, "Redesign 2026-11-26"; this file: how to call it)
 
-The module registers one dental arch scan (STL) onto a CBCT or CT volume, raw
-or a masked Mandible/Maxilla export:
-    DentalSegmentator (AI) finds the chosen jaw's teeth -> their crown tops ->
+The module registers one dental arch scan (STL) onto a CBCT or CT volume: a
+full raw scan, a cropped scan, or a segmented Mandible/Maxilla export:
+    DentalSegmentator (AI) finds the chosen jaw's teeth (its own label when
+    both jaws are in the scan, every tooth when only one is) -> their crown
+    tops along the plane through the cusp tips ->
     the scan's own outer surface there (level measured per scan, no fixed HU)
     -> STL crowns (classical crop) -> FPFH + TEASER++ -> cascaded ICP.
 The AI is fp32 everywhere, so the result is the same on every PC; only the
@@ -16,7 +18,7 @@ else the CPU).
 Compile (registration/):
     dentalregistrationengine.cpp   entry point
     dentalsegmenter.cpp            AI: ONNX Runtime, devices, self-test, tiles
-    cbctvolume.cpp                 volume geometry, HU harmonisation, padding
+    cbctvolume.cpp                 volume geometry, values as stored, padding (summary only)
     aicrowns.cpp                   AI labels -> crown tops -> CBCT outer surface
     stlcrownsegmenter.cpp          STL crowns (classical)
     registrationmodel.cpp          STL crop, FPFH + TEASER++, ICP (Q_OBJECT: moc)

@@ -49,6 +49,103 @@ double angleDeg(const V3& a, const V3& b) {
     return std::acos(std::clamp(rm::dot(rm::normalized(a), rm::normalized(b)), -1.0, 1.0)) * 180.0 / kPi;
 }
 
+const float kNone = -std::numeric_limits<float>::max();
+const double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// Local tops of a point set along `up`: per cell of `cell` mm in the plane
+// normal to `up`, the highest point within `radius`. The cells reach past the
+// points so that surface points just outside them still find their local top.
+struct TopMap {
+    V3 e1, e2;
+    double u0 = 0.0, v0 = 0.0, cell = 0.5;
+    int nu = 0, nv = 0;
+    std::vector<float> env;      // local top per cell; kNone where no point is near
+    std::vector<double> h;       // height of each point along `up`, from the origin
+    std::vector<size_t> cellOf;  // cell of each point
+    // Point q lies within `depth` of its local top.
+    bool inBand(size_t q, double depth) const { return h[q] >= static_cast<double>(env[cellOf[q]]) - depth; }
+};
+
+TopMap topMap(const std::vector<V3>& pts, const V3& origin, const V3& up, double radius, double cell) {
+    TopMap m;
+    m.cell = cell;
+    const V3 helper = std::fabs(up.x) < 0.9 ? V3(1.0, 0.0, 0.0) : V3(0.0, 1.0, 0.0);
+    m.e1 = rm::normalized(rm::cross(up, helper));
+    m.e2 = rm::cross(up, m.e1);
+    const size_t n = pts.size();
+    if (n == 0) {
+        return m;
+    }
+    std::vector<double> pu(n), pv(n);
+    m.h.resize(n);
+    m.cellOf.resize(n);
+    double umin = 1e300, umax = -1e300, vmin = 1e300, vmax = -1e300;
+    for (size_t q = 0; q < n; ++q) {
+        const V3 d = pts[q] - origin;
+        pu[q] = rm::dot(d, m.e1);
+        pv[q] = rm::dot(d, m.e2);
+        m.h[q] = rm::dot(d, up);
+        umin = std::min(umin, pu[q]);
+        umax = std::max(umax, pu[q]);
+        vmin = std::min(vmin, pv[q]);
+        vmax = std::max(vmax, pv[q]);
+    }
+    const double pad = radius + 1.0;
+    m.u0 = umin - pad;
+    m.v0 = vmin - pad;
+    m.nu = static_cast<int>(std::floor((umax + pad - m.u0) / cell)) + 1;
+    m.nv = static_cast<int>(std::floor((vmax + pad - m.v0) / cell)) + 1;
+    const size_t nu = static_cast<size_t>(m.nu);
+    std::vector<float> top(nu * static_cast<size_t>(m.nv), kNone);
+    for (size_t q = 0; q < n; ++q) {
+        const int a = std::clamp(static_cast<int>(std::floor((pu[q] - m.u0) / cell)), 0, m.nu - 1);
+        const int b = std::clamp(static_cast<int>(std::floor((pv[q] - m.v0) / cell)), 0, m.nv - 1);
+        m.cellOf[q] = static_cast<size_t>(b) * nu + static_cast<size_t>(a);
+        top[m.cellOf[q]] = std::max(top[m.cellOf[q]], static_cast<float>(m.h[q]));
+    }
+    const int R = static_cast<int>(std::ceil(radius / cell));
+    std::vector<std::pair<int, int>> off;
+    for (int db = -R; db <= R; ++db) {
+        for (int da = -R; da <= R; ++da) {
+            if (static_cast<double>(da * da + db * db) * cell * cell <= radius * radius) {
+                off.emplace_back(da, db);
+            }
+        }
+    }
+    m.env.assign(top.size(), kNone);
+    for (int b = 0; b < m.nv; ++b) {
+        for (int a = 0; a < m.nu; ++a) {
+            float best = kNone;
+            for (const auto& o : off) {
+                const int aa = a + o.first, bb = b + o.second;
+                if (aa >= 0 && aa < m.nu && bb >= 0 && bb < m.nv) {
+                    best = std::max(best, top[static_cast<size_t>(bb) * nu + static_cast<size_t>(aa)]);
+                }
+            }
+            m.env[static_cast<size_t>(b) * nu + static_cast<size_t>(a)] = best;
+        }
+    }
+    return m;
+}
+
+// Removes the 6-connected components of `mask` under minVox voxels; returns
+// how many there were.
+int dropIslands(std::vector<uint8_t>& mask, const int n[3], double minVox) {
+    std::vector<int32_t> comp;
+    std::vector<int64_t> sizes;
+    const int K = vol::components6(mask, n, comp, sizes);
+    int dropped = 0;
+    for (int k = 1; k <= K; ++k) {
+        dropped += static_cast<double>(sizes[static_cast<size_t>(k)]) < minVox ? 1 : 0;
+    }
+    for (size_t i = 0; i < mask.size(); ++i) {
+        if (comp[i] > 0 && static_cast<double>(sizes[static_cast<size_t>(comp[i])]) < minVox) {
+            mask[i] = 0;
+        }
+    }
+    return dropped;
+}
+
 }  // namespace
 
 bool AiCrowns::onCrownTop(const V3& lps) const {
@@ -151,25 +248,118 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
         }
     }
 
-    // ---- 2. The chosen jaw's teeth, without islands ----
-    std::vector<uint8_t> T(N, 0);
+    // ---- 2. The chosen jaw's teeth: one jaw in the tiles, or two? ----
+    // With both jaws in the scan the AI's upper/lower labels are right. With
+    // one jaw (a segmented Mandible/Maxilla export, a crop) it calls 25-81% of
+    // that jaw's teeth the other jaw's, so every tooth is this jaw's. Test,
+    // along the patient axis: the crown band (top crownDepthMm under the local
+    // top) of ALL teeth against the own label's. With two jaws the all-teeth
+    // band is the other jaw's root tips, beyond the own crown tops and in bone;
+    // with one jaw it is the same crowns. No padding and no bone label names.
+    const V3 prior = rm::normalized(L.upPrior);
+    const double minVox = mi.minIslandMm3 / vox;
+    std::vector<uint8_t> own(N, 0), all(N, 0);
     for (size_t i = 0; i < N; ++i) {
-        T[i] = (lab[i] == L.ownTeeth || (L.bothToothLabels && lab[i] == L.otherTeeth)) ? 1 : 0;
+        own[i] = lab[i] == L.ownTeeth ? 1 : 0;
+        all[i] = (lab[i] == L.ownTeeth || lab[i] == L.otherTeeth) ? 1 : 0;
     }
+    const int droppedOwn = dropIslands(own, out.n, minVox);
+    const int droppedAll = dropIslands(all, out.n, minVox);
+    auto isBone = [&](size_t i) { return lab[i] == mi.labelUpperSkull || lab[i] == mi.labelMandible; };
+    out.bandOffsetMm = kNaN;
+    out.boneShare = 0.0;
     {
-        std::vector<int32_t> comp;
-        std::vector<int64_t> sizes;
-        const int K = vol::components6(T, out.n, comp, sizes);
-        const double minVox = mi.minIslandMm3 / vox;
-        int dropped = 0;
-        for (int k = 1; k <= K; ++k) {
-            dropped += static_cast<double>(sizes[static_cast<size_t>(k)]) < minVox ? 1 : 0;
-        }
+        std::vector<size_t> ai;  // voxel of each all-teeth point
+        std::vector<V3> ap, op;  // all-teeth and own-label points
+        V3 c0;
         for (size_t i = 0; i < N; ++i) {
-            if (comp[i] > 0 && static_cast<double>(sizes[static_cast<size_t>(comp[i])]) < minVox) {
-                T[i] = 0;
+            if (all[i]) {
+                ai.push_back(i);
+                ap.push_back(lpsOf(i));
+                c0 = c0 + ap.back();
+                if (own[i]) {
+                    op.push_back(ap.back());
+                }
             }
         }
+        if (!ap.empty()) {
+            c0 = (1.0 / static_cast<double>(ap.size())) * c0;
+            const TopMap am = topMap(ap, c0, prior, p.topRadiusMm, 0.5);
+            const TopMap om = topMap(op, c0, prior, p.topRadiusMm, 0.5);
+            std::vector<double> ha, ho;
+            for (size_t q = 0; q < ap.size(); ++q) {
+                if (am.inBand(q, p.crownDepthMm)) {
+                    ha.push_back(am.h[q]);
+                }
+            }
+            for (size_t q = 0; q < op.size(); ++q) {
+                if (om.inBand(q, p.crownDepthMm)) {
+                    ho.push_back(om.h[q]);
+                }
+            }
+            if (!ho.empty()) {
+                out.bandOffsetMm = rm::medianInPlace(ha) - rm::medianInPlace(ho);
+            }
+            // Bone 1 and 2 mm beyond the top surface of the all-teeth band,
+            // along the canonical axis of the patient axis.
+            const V3 dc = grid.lpsToCanon.apply(c0 + prior) - grid.lpsToCanon.apply(c0);
+            int ax = 0;
+            for (int a = 1; a < 3; ++a) {
+                if (std::fabs(dc[a]) > std::fabs(dc[ax])) {
+                    ax = a;
+                }
+            }
+            const int sg = dc[ax] > 0.0 ? 1 : -1;
+            const int k1 = std::max(1, static_cast<int>(std::lround(std::fabs(dc[ax]))));
+            const long long stride[3] = {1, static_cast<long long>(nx),
+                                         static_cast<long long>(nx) * static_cast<long long>(ny)};
+            size_t valid = 0, bone = 0;
+            for (size_t q = 0; q < ai.size(); ++q) {
+                if (!am.inBand(q, p.crownDepthMm)) {
+                    continue;
+                }
+                const size_t i = ai[q];
+                const int c[3] = {static_cast<int>(i % static_cast<size_t>(nx)),
+                                  static_cast<int>((i / static_cast<size_t>(nx)) % static_cast<size_t>(ny)),
+                                  static_cast<int>(i / (static_cast<size_t>(nx) * static_cast<size_t>(ny)))};
+                auto at = [&](int k) {
+                    return static_cast<size_t>(static_cast<long long>(i) + static_cast<long long>(sg * k) * stride[ax]);
+                };
+                if (c[ax] + sg < 0 || c[ax] + sg >= out.n[ax] || all[at(1)]) {
+                    continue;  // not the band's top surface, or at the tiles' edge
+                }
+                bool seen = false, hit = false;
+                for (int k = k1; k <= 2 * k1; k += k1) {
+                    if (c[ax] + sg * k >= 0 && c[ax] + sg * k < out.n[ax]) {
+                        seen = true;
+                        hit = hit || isBone(at(k));
+                    }
+                }
+                valid += seen ? 1 : 0;
+                bone += hit ? 1 : 0;
+            }
+            out.boneShare = valid > 0 ? static_cast<double>(bone) / static_cast<double>(valid) : 0.0;
+        }
+        const double boneMm3 = out.labelMm3[mi.labelUpperSkull] + out.labelMm3[mi.labelMandible];
+        const bool twoJaws = std::isfinite(out.bandOffsetMm) && out.bandOffsetMm >= p.twoJawMinBandOffsetMm &&
+                             (out.boneShare >= p.twoJawMinBoneShare || boneMm3 < p.boneTestMinMm3);
+        out.oneJaw = !twoJaws;
+        std::ostringstream s;
+        s << std::fixed << std::setprecision(1) << "Jaws in the crown tiles: " << (out.oneJaw ? "one" : "two")
+          << " - the all-teeth crown band lies ";
+        if (std::isfinite(out.bandOffsetMm)) {
+            s << out.bandOffsetMm << " mm beyond the " << L.jawName << "-label band";
+        } else {
+            s << "alone (no " << L.jawName << "-label teeth)";
+        }
+        s << " (two jaws from " << p.twoJawMinBandOffsetMm << " mm), " << std::setprecision(0)
+          << 100.0 * out.boneShare << "% of its top faces bone (two jaws from " << 100.0 * p.twoJawMinBoneShare
+          << "%" << (boneMm3 < p.boneTestMinMm3 ? "; too little bone to test" : "") << ").";
+        out.notes.push_back(s.str());
+    }
+    std::vector<uint8_t> T = out.oneJaw ? std::move(all) : std::move(own);
+    {
+        const int dropped = out.oneJaw ? droppedAll : droppedOwn;
         if (dropped > 0) {
             out.notes.push_back("Dropped " + std::to_string(dropped) + " tooth islands under " +
                                 fixed(mi.minIslandMm3, 0) + " mm3.");
@@ -187,15 +377,17 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
                     " mm3).");
     }
 
-    // ---- 3. Occlusal up: from the tooth voxels at the jaw's own bone (roots)
-    //         to those clear of it (crowns). Both sets span the arch, so their
-    //         sideways offsets cancel. ----
-    V3 up = rm::normalized(L.upPrior);
+    // ---- 3. Which way the crowns point: from the tooth voxels next to bone
+    //         (roots) to those clear of it (crowns). Any AI bone counts: on a
+    //         one-jaw scan the AI often names the jaw's bone wrongly. Only a
+    //         check that a one-jaw scan holds the chosen jaw; the direction is
+    //         too rough for the band's axis (40-71 deg off on five raw scans). ----
+    out.rootsFromPriorDeg = kNaN;
     {
         std::vector<uint8_t> bone(N, 0);
         size_t nb = 0;
         for (size_t i = 0; i < N; ++i) {
-            bone[i] = lab[i] == L.ownBone ? 1 : 0;
+            bone[i] = isBone(i) ? 1 : 0;
             nb += bone[i];
         }
         V3 crown, root;
@@ -215,26 +407,27 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
         }
         const double minVoxels = 50.0 / vox;  // 50 mm3 each
         if (nc >= minVoxels && nr >= minVoxels) {
-            const V3 u = rm::normalized((1.0 / nc) * crown - (1.0 / nr) * root);
-            const double ang = angleDeg(u, up);
-            if (ang <= 70.0) {
-                up = u;
-            } else {
-                out.notes.push_back("The roots-to-crowns direction is " + fixed(ang, 0) +
-                                    " deg from the patient axis; the patient axis is used.");
+            const V3 u = (1.0 / nc) * crown - (1.0 / nr) * root;
+            if (rm::dot(u, u) > 1e-6) {
+                out.rootsFromPriorDeg = angleDeg(u, prior);
             }
-        } else {
-            out.notes.push_back("Too little of the jaw's own bone next to the teeth; occlusal-up is the patient axis.");
         }
+    }
+    if (out.oneJaw && std::isfinite(out.rootsFromPriorDeg) && out.rootsFromPriorDeg > p.maxCrownDirectionDeg) {
+        out.wrongJaw = true;
+        return fail("The teeth in this scan point away from the " + L.jawName + " crown side (roots-to-crowns " +
+                    fixed(out.rootsFromPriorDeg, 0) + " deg from it): the scan seems to hold the " + L.otherJawName +
+                    " jaw. Check the jaw choice.");
     }
     // ---- 4. Crown top: within crownDepthMm of the local top, along the
     //         occlusal-plane normal ----
-    // The roots-to-crowns direction above only starts it. The band is measured
-    // along the normal of the plane through the teeth's top points (cusp tips,
-    // incisal edges), which is how the STL is levelled, so both bands get the
-    // same depth and tilt. With the roots-to-crowns direction (5.4 deg off on
-    // AJAY lower) the CBCT band ran to 13 mm at the front teeth against 7 mm
-    // on the trimmed STL.
+    // The band is measured along the normal of the plane through the teeth's
+    // top points (cusp tips, incisal edges), which is how the STL is levelled,
+    // so both bands get the same depth and tilt. The fit starts from the
+    // patient axis and may tilt up to maxOcclusalTiltDeg. It used to start
+    // from roots-to-crowns, which overruled the plane when they differed by
+    // more than 30 deg: ARJU lower's band was then cut 48 deg off (1.12 mm,
+    // against 0.29 mm on its export with the plane accepted).
     std::vector<V3> tp(tv.size());
     V3 origin;
     for (size_t q = 0; q < tv.size(); ++q) {
@@ -242,78 +435,14 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
         origin = origin + tp[q];
     }
     origin = (1.0 / static_cast<double>(tv.size())) * origin;
-    const double cell = 0.5;  // mm, in the occlusal plane
-    const float kNone = -std::numeric_limits<float>::max();
-    std::vector<double> ph(tv.size());
-    std::vector<size_t> cellOf(tv.size());
-    std::vector<float> env;
-    V3 e1, e2;
-    double u0 = 0.0, v0 = 0.0;
-    int nu = 0, nv = 0;
-    // Heights along `upv` and the local top: the highest tooth point within
-    // topRadiusMm. The grid reaches past the teeth so that the surface points
-    // just outside them still find their local top.
-    auto envelope = [&](const V3& upv) {
-        const V3 helper = std::fabs(upv.x) < 0.9 ? V3(1.0, 0.0, 0.0) : V3(0.0, 1.0, 0.0);
-        e1 = rm::normalized(rm::cross(upv, helper));
-        e2 = rm::cross(upv, e1);
-        std::vector<double> pu(tv.size()), pv(tv.size());
-        double umin = 1e300, umax = -1e300, vmin = 1e300, vmax = -1e300;
-        for (size_t q = 0; q < tv.size(); ++q) {
-            const V3 d = tp[q] - origin;
-            pu[q] = rm::dot(d, e1);
-            pv[q] = rm::dot(d, e2);
-            ph[q] = rm::dot(d, upv);
-            umin = std::min(umin, pu[q]);
-            umax = std::max(umax, pu[q]);
-            vmin = std::min(vmin, pv[q]);
-            vmax = std::max(vmax, pv[q]);
-        }
-        const double pad = p.topRadiusMm + 1.0;
-        u0 = umin - pad;
-        v0 = vmin - pad;
-        nu = static_cast<int>(std::floor((umax + pad - u0) / cell)) + 1;
-        nv = static_cast<int>(std::floor((vmax + pad - v0) / cell)) + 1;
-        std::vector<float> top(static_cast<size_t>(nu) * static_cast<size_t>(nv), kNone);
-        for (size_t q = 0; q < tv.size(); ++q) {
-            const int a = std::clamp(static_cast<int>(std::floor((pu[q] - u0) / cell)), 0, nu - 1);
-            const int b = std::clamp(static_cast<int>(std::floor((pv[q] - v0) / cell)), 0, nv - 1);
-            cellOf[q] = static_cast<size_t>(b) * static_cast<size_t>(nu) + static_cast<size_t>(a);
-            top[cellOf[q]] = std::max(top[cellOf[q]], static_cast<float>(ph[q]));
-        }
-        const int R = static_cast<int>(std::ceil(p.topRadiusMm / cell));
-        std::vector<std::pair<int, int>> off;
-        for (int db = -R; db <= R; ++db) {
-            for (int da = -R; da <= R; ++da) {
-                if (static_cast<double>(da * da + db * db) * cell * cell <= p.topRadiusMm * p.topRadiusMm) {
-                    off.emplace_back(da, db);
-                }
-            }
-        }
-        const int nOff = static_cast<int>(off.size());
-        env.assign(top.size(), kNone);
-        for (int b = 0; b < nv; ++b) {
-            for (int a = 0; a < nu; ++a) {
-                float m = kNone;
-                for (int o = 0; o < nOff; ++o) {
-                    const int aa = a + off[static_cast<size_t>(o)].first;
-                    const int bb = b + off[static_cast<size_t>(o)].second;
-                    if (aa >= 0 && aa < nu && bb >= 0 && bb < nv) {
-                        m = std::max(m, top[static_cast<size_t>(bb) * static_cast<size_t>(nu) + static_cast<size_t>(aa)]);
-                    }
-                }
-                env[static_cast<size_t>(b) * static_cast<size_t>(nu) + static_cast<size_t>(a)] = m;
-            }
-        }
-    };
-    V3 occ = up;
-    envelope(occ);
-    for (int it = 0; it < 2; ++it) {
+    V3 occ = prior;
+    TopMap tm = topMap(tp, origin, occ, p.topRadiusMm, 0.5);
+    for (int it = 0; it < 3; ++it) {
         // The plane through the points within 0.5 mm of their local top.
         V3 mean;
         double cnt = 0.0;
         for (size_t q = 0; q < tv.size(); ++q) {
-            if (ph[q] >= static_cast<double>(env[cellOf[q]]) - 0.5) {
+            if (tm.inBand(q, 0.5)) {
                 mean = mean + tp[q];
                 cnt += 1.0;
             }
@@ -324,7 +453,7 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
         mean = (1.0 / cnt) * mean;
         Eigen::Matrix3d C = Eigen::Matrix3d::Zero();
         for (size_t q = 0; q < tv.size(); ++q) {
-            if (ph[q] >= static_cast<double>(env[cellOf[q]]) - 0.5) {
+            if (tm.inBand(q, 0.5)) {
                 const V3 d = tp[q] - mean;
                 const Eigen::Vector3d e(d.x, d.y, d.z);
                 C += e * e.transpose();
@@ -336,32 +465,36 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
             nrm = -nrm;
         }
         nrm = rm::normalized(nrm);
-        if (angleDeg(nrm, up) > 30.0) {
-            out.notes.push_back("The plane through the crown tops is " + fixed(angleDeg(nrm, up), 0) +
-                                " deg from the roots-to-crowns direction; the latter is kept.");
+        if (angleDeg(nrm, prior) > p.maxOcclusalTiltDeg) {
+            out.notes.push_back("The plane through the crown tops is " + fixed(angleDeg(nrm, prior), 0) +
+                                " deg from the patient axis (limit " + fixed(p.maxOcclusalTiltDeg, 0) +
+                                "); the previous normal is kept.");
             break;
         }
+        const bool settled = angleDeg(nrm, occ) < 0.1;
         occ = nrm;
-        envelope(occ);
+        tm = topMap(tp, origin, occ, p.topRadiusMm, 0.5);
+        if (settled) {
+            break;
+        }
     }
     out.upLps = occ;
-    out.upFromPriorDeg = angleDeg(occ, L.upPrior);
-    out.planeFromRootsDeg = angleDeg(occ, up);
+    out.upFromPriorDeg = angleDeg(occ, prior);
     out.frameOrigin = origin;
-    out.frameE1 = e1;
-    out.frameE2 = e2;
-    out.envU0 = u0;
-    out.envV0 = v0;
-    out.envCell = cell;
-    out.envNu = nu;
-    out.envNv = nv;
-    out.envelope = env;
+    out.frameE1 = tm.e1;
+    out.frameE2 = tm.e2;
+    out.envU0 = tm.u0;
+    out.envV0 = tm.v0;
+    out.envCell = tm.cell;
+    out.envNu = tm.nu;
+    out.envNv = tm.nv;
+    out.envelope = tm.env;
     out.depthMaxMm = p.crownDepthMm;
 
     std::vector<uint8_t> CT(N, 0);
     size_t nCT = 0;
     for (size_t q = 0; q < tv.size(); ++q) {
-        if (ph[q] >= static_cast<double>(env[cellOf[q]]) - p.crownDepthMm) {
+        if (tm.inBand(q, p.crownDepthMm)) {
             CT[tv[q]] = 1;
             ++nCT;
         }
@@ -414,7 +547,7 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
 
     // ---- 6. Distances to the crown-top surface and to the other jaw's teeth ----
     vol::distanceSquared(shell, out.n, grid.step, out.dShell2);
-    if (!L.bothToothLabels) {
+    if (!out.oneJaw) {
         std::vector<uint8_t> other(N, 0);
         size_t no = 0;
         for (size_t i = 0; i < N; ++i) {
@@ -466,12 +599,14 @@ AiCrowns buildAiCrowns(const CbctVolume& vol, const CanonicalGrid& grid, const B
 
     std::ostringstream s;
     s << std::fixed << std::setprecision(0) << "Crowns (" << L.jawName
-      << (L.bothToothLabels ? ", one-jaw scan: both tooth labels" : "") << "): teeth " << out.teethMm3
+      << (out.oneJaw ? ", one jaw: both tooth labels" : ", two jaws: own label") << "): teeth " << out.teethMm3
       << " mm3, crown tops " << out.crownTopMm3 << " mm3 (top " << std::setprecision(1) << p.crownDepthMm
-      << " mm), occlusal plane normal " << out.upFromPriorDeg << " deg from the patient axis (" << out.planeFromRootsDeg
-      << " deg from roots-to-crowns); surface level "
-      << std::setprecision(0) << out.level << " (stored values: crowns " << out.insideValue << ", outside "
-      << out.outsideValue << ")";
+      << " mm), occlusal plane normal " << out.upFromPriorDeg << " deg from the patient axis";
+    if (std::isfinite(out.rootsFromPriorDeg)) {
+        s << " (roots-to-crowns " << out.rootsFromPriorDeg << " deg)";
+    }
+    s << "; surface level " << std::setprecision(0) << out.level << " (stored values: crowns " << out.insideValue
+      << ", outside " << out.outsideValue << ")";
     out.notes.push_back(s.str());
     out.ok = true;
     return out;

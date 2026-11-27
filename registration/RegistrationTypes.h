@@ -84,13 +84,28 @@ struct CrownTopParams {
     // Outer-surface points are kept within this of the crown-top surface.
     double shellMm = 1.0;
 
-    // A one-jaw scan is a masked Mandible/Maxilla export: at least half of the
-    // volume is its fill, and there is less of the other jaw's bone than this.
-    // The AI's upper/lower split is then unreliable (AJAY masked mandible: 1.9
-    // of 6.5 cm3 of crowns labelled upper), so both tooth labels are used. AJAY:
-    // 2.6 cm3 of upper skull in the masked mandible export, 175 cm3 in the raw
-    // scan, 28 cm3 of mandible. Raw scans keep the AI's own labels.
-    double oneJawMaxOtherBoneCm3 = 10.0;
+    // One jaw or two in the crown tiles (aicrowns.cpp, step 2). With both jaws
+    // the AI's upper/lower labels are right; with one jaw (a segmented
+    // Mandible/Maxilla export, a crop) it calls 25-81% of that jaw's teeth the
+    // other jaw's, so all teeth are used. Two jaws when the crown band of ALL
+    // teeth (top crownDepthMm along the patient axis) lies at least
+    // twoJawMinBandOffsetMm beyond the own label's band - it is then the other
+    // jaw's root tips - and at least twoJawMinBoneShare of its top faces AI bone
+    // 1-2 mm further out. Measured (plan "Segmented inputs", 60 jaws): offset
+    // +7.2 to +25.9 mm on 21 two-jaw scans, -8.1 to +0.9 mm on 39 one-jaw
+    // exports; bone share 0.28-0.79 vs 0.00-0.18. The bone test is skipped when
+    // the tiles hold less bone than boneTestMinMm3 (a teeth-only volume).
+    double twoJawMinBandOffsetMm = 4.0;
+    double twoJawMinBoneShare = 0.20;
+    double boneTestMinMm3 = 2000.0;
+
+    // The occlusal plane (through the cusp tips) is fitted starting from the
+    // patient axis and may tilt this far from it; a larger tilt keeps the last
+    // accepted normal. On one-jaw scans the roots-to-crowns direction must lie
+    // within maxCrownDirectionDeg of the chosen jaw's crown side, or the scan
+    // holds the other jaw (one-jaw exports: 7-55 deg).
+    double maxOcclusalTiltDeg = 45.0;
+    double maxCrownDirectionDeg = 90.0;
 
     // Too little crown top or outer surface means no usable teeth: an error.
     double minCrownTopMm3 = 300.0;

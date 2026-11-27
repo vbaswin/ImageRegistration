@@ -372,6 +372,7 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
         // Which labels are the chosen jaw.
         CrownLabels L;
         L.jawName = jawName;
+        L.otherJawName = upperJaw ? "lower" : "upper";
         L.ownTeeth = upperJaw ? upT : loT;
         L.otherTeeth = upperJaw ? loT : upT;
         L.ownBone = upperJaw ? mi.labelUpperSkull : mi.labelMandible;
@@ -522,13 +523,9 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                   << st.mm3[mi.labelMandible] / 1000.0 << ", teeth " << (st.mm3[upT] + st.mm3[loT]) / 1000.0 << "\n";
                 res.aiSummary += s.str();
             }
-            // One-jaw scan: a masked export (most of the volume is its fill)
-            // without the other jaw's bone. The AI then calls some crown tops
-            // the other jaw's, so both tooth labels are this jaw's teeth. A raw
-            // scan keeps the AI's own upper/lower labels, right at full
-            // resolution even where the jaws' crowns touch.
-            L.bothToothLabels = vol.paddingShare() >= 0.5 &&
-                                st.mm3[otherBone] / 1000.0 < cp.oneJawMaxOtherBoneCm3;
+            // One jaw or two is decided on the full-resolution crown tiles
+            // (buildAiCrowns, step 2): with one jaw both tooth labels are this
+            // jaw's teeth, with two the AI's own label is used.
             if (!layout(m->loc, &err)) {
                 return fail(err);
             }
@@ -536,19 +533,21 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                 res.aiSummary += m->seg.log();
                 return fail(err);
             }
-            // Full-resolution labels: upper teeth below the lower ones mean the
-            // scan's orientation tags are wrong; the labels are then swapped.
+            // Full-resolution labels of a two-jaw scan: upper teeth below the
+            // lower ones mean the scan's orientation tags are wrong; the labels
+            // are then swapped. (On a one-jaw scan the labels are mixed anyway.)
             const double* bm = crowns.labelMm3;
             const double* bs = crowns.labelS;
-            if (!L.bothToothLabels && bm[upT] >= 2000.0 && bm[loT] >= 2000.0 && bs[upT] < bs[loT] - 1.0 &&
+            if (!crowns.oneJaw && bm[upT] >= 2000.0 && bm[loT] >= 2000.0 && bs[upT] < bs[loT] - 1.0 &&
                 L.ownTeeth == (upperJaw ? upT : loT)) {
                 std::swap(L.ownTeeth, L.otherTeeth);
                 std::swap(L.ownBone, otherBone);
                 reasons.push_back("The AI's upper and lower labels were upside down in this scan; check its orientation.");
                 crowns = buildAiCrowns(vol, grid, m->box, mi, L, cp);
             }
-            const bool tooFew = !crowns.ok && (crowns.teethMm3 < cp.minCrownTopMm3 || crowns.crownTopMm3 < cp.minCrownTopMm3);
-            if (tooFew && !L.bothToothLabels && bm[L.otherTeeth] >= 1000.0 && bm[L.ownTeeth] < cp.minCrownTopMm3) {
+            const bool tooFew = !crowns.ok && !crowns.wrongJaw &&
+                                (crowns.teethMm3 < cp.minCrownTopMm3 || crowns.crownTopMm3 < cp.minCrownTopMm3);
+            if (tooFew && !crowns.oneJaw && bm[L.otherTeeth] >= 1000.0 && bm[L.ownTeeth] < cp.minCrownTopMm3) {
                 return fail("The " + jawName + " teeth were not found in this scan (only " +
                             (upperJaw ? std::string("lower") : std::string("upper")) +
                             " teeth were). Check the jaw choice.");
@@ -568,8 +567,8 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
             reasons.push_back("The AI found teeth only after shifting this scan's values by " + fixed(m->offset, 0) +
                               "; check the result.");
         }
-        if (L.bothToothLabels) {
-            res.aiSummary += "One-jaw scan: both tooth labels are the " + jawName + " teeth.\n";
+        if (crowns.oneJaw) {
+            res.aiSummary += "One jaw in the crown tiles: both tooth labels are the " + jawName + " teeth.\n";
         }
         for (const std::string& n : crowns.notes) {
             res.aiSummary += n + "\n";

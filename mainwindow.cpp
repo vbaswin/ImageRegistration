@@ -181,6 +181,24 @@ void MainWindow::setupUI()
     autoLayout->addWidget(m_autoValueLabel);
     autoLayout->addWidget(m_autoDetailLabel);
 
+    // ---- registration time readout ----
+    // The operator's wait: from the Auto Register click until the STL is drawn
+    // with its transform (AI, matching, applying and drawing the result).
+    // No colour: a time has no pass/fail threshold.
+    m_timeBox = new QGroupBox("Registration Time", m_rightControlsWidget);
+    QVBoxLayout* timeLayout = new QVBoxLayout(m_timeBox);
+
+    m_timeValueLabel = new QLabel("--", m_timeBox);
+    m_timeValueLabel->setAlignment(Qt::AlignCenter);
+    m_timeValueLabel->setFont(autoFont);
+
+    m_timeDetailLabel = new QLabel(QString(), m_timeBox);
+    m_timeDetailLabel->setAlignment(Qt::AlignCenter);
+    m_timeDetailLabel->setWordWrap(true);
+
+    timeLayout->addWidget(m_timeValueLabel);
+    timeLayout->addWidget(m_timeDetailLabel);
+
     QVBoxLayout *vLayout = new QVBoxLayout(m_rightControlsWidget);
 
     // Caption on the left, the editable field on the right.
@@ -211,6 +229,8 @@ void MainWindow::setupUI()
     vLayout->addWidget(m_rangeShiftSlider);
     vLayout->addSpacing(12);
     vLayout->addWidget(m_autoBox);
+    vLayout->addSpacing(8);
+    vLayout->addWidget(m_timeBox);
     vLayout->addSpacing(8);
     vLayout->addWidget(m_rmsBox);
     vLayout->addStretch(1);
@@ -743,10 +763,17 @@ void MainWindow::showAutoAccuracyMessage(const QString& text) {
     m_autoValueLabel->setStyleSheet(QString());
     m_autoDetailLabel->setText(text);
     m_autoBox->setStyleSheet(QString());
+    // No result on screen, so no time either.
+    showRegisterTime(-1.0, "Auto Register click to STL placed");
 }
 
-void MainWindow::updateAutoAccuracyDisplay(
-    const ImageRegistration::RegistrationResult& result, double elapsedSec) {
+void MainWindow::showRegisterTime(double elapsedSec, const QString& caption) {
+    m_timeValueLabel->setText(elapsedSec < 0.0 ? QString("--")
+                                               : QString::number(elapsedSec, 'f', 2) + " s");
+    m_timeDetailLabel->setText(caption);
+}
+
+void MainWindow::updateAutoAccuracyDisplay(const ImageRegistration::RegistrationResult& result) {
     if (!result.success) {
         showAutoAccuracyMessage("No automatic measure available");
         return;
@@ -756,14 +783,12 @@ void MainWindow::updateAutoAccuracyDisplay(
     m_autoValueLabel->setText(QString::number(s.residualP50Mm, 'f', 3) + " mm");
     m_autoDetailLabel->setText(
         QString("median residual | %1% of crown points within 0.5 mm\n"
-                "%2 CBCT crown points, surface level %3 | %4\n%5\n"
-                "Time: %6 s (Auto Register to STL placed)")
+                "%2 CBCT crown points, surface level %3 | %4\n%5")
             .arg(QString::number(s.within05, 'f', 1))
             .arg(s.crownPoints)
             .arg(QString::number(s.surfaceLevel, 'f', 0))
             .arg(QString::fromStdString(result.path))
-            .arg(QString::fromStdString(result.device))
-            .arg(QString::number(elapsedSec, 'f', 2)));
+            .arg(QString::fromStdString(result.device)));
     m_autoDetailLabel->setToolTip(QString::fromStdString(result.stlSummary + "\n" + result.volumeSummary +
                                                          "\n" + result.aiSummary));
 
@@ -931,14 +956,14 @@ void MainWindow::onRegistrationFinished(const ImageRegistration::RegistrationRes
         }
         setStlRegistrationState(identityMatrix.GetPointer(), false);
         showRmsMessage("Registration failed");
-        showAutoAccuracyMessage(
-            m_registerClock.isValid()
-                ? QString("Registration failed after %1 s")
-                      .arg(QString::number(m_registerClock.elapsed() / 1000.0, 'f', 2))
-                : QString("Registration failed"));
+        showAutoAccuracyMessage("Registration failed");
+        const bool cancelled = result.message == "Cancelled.";
+        if (!cancelled && m_registerClock.isValid()) {
+            showRegisterTime(m_registerClock.elapsed() / 1000.0, "Auto Register click to failure");
+        }
         updateControlsEnabled();
         m_renderWindow->Render();
-        if (result.message != "Cancelled.") {
+        if (!cancelled) {
             QMessageBox::warning(this, "Auto Register", QString::fromStdString(result.message));
         }
         return;
@@ -951,7 +976,8 @@ void MainWindow::onRegistrationFinished(const ImageRegistration::RegistrationRes
     // AI, matching, and applying and drawing the result).
     const double elapsedSec = m_registerClock.isValid() ? m_registerClock.elapsed() / 1000.0 : total;
     qDebug().noquote() << "Auto Register to STL placed:" << QString::number(elapsedSec, 'f', 2) << "s";
-    updateAutoAccuracyDisplay(result, elapsedSec);
+    updateAutoAccuracyDisplay(result);
+    showRegisterTime(elapsedSec, "Auto Register click to STL placed");
     updateRmsDisplay(m_regVM->calculateRMS());
     updateControlsEnabled();
 

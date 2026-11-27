@@ -84,10 +84,11 @@ public slots:
     void applySuggestedRangeShift();
     void updateRmsDisplay(const ImageRegistration::RmsResult& result);
     void showRmsMessage(const QString& text);
-    // elapsedSec: Auto Register click -> STL drawn with its transform.
-    void updateAutoAccuracyDisplay(
-        const ImageRegistration::RegistrationResult& result, double elapsedSec);
+    void updateAutoAccuracyDisplay(const ImageRegistration::RegistrationResult& result);
+    // Also clears the Registration Time box: it belongs to the same run.
     void showAutoAccuracyMessage(const QString& text);
+    // elapsedSec < 0 shows "--".
+    void showRegisterTime(double elapsedSec, const QString& caption);
     void updateControlsEnabled();
 
     vtkNew<vtkCellPicker> m_cellPicker;
@@ -110,7 +111,8 @@ public slots:
     QPushButton* m_cancelBtn = nullptr;
     QPushButton *m_autoRegisterBtn = nullptr;
     // Started on the Auto Register click, read when the STL is drawn with
-    // its transform: the time the operator waits, shown in the result box.
+    // its transform: the time the operator waits, shown in the Registration
+    // Time box.
     QElapsedTimer m_registerClock;
     QPushButton* m_selectPointsBtn = nullptr;
     QPushButton* m_clearSelectPointsBtn = nullptr;
@@ -125,6 +127,11 @@ public slots:
     QGroupBox* m_autoBox = nullptr;
     QLabel* m_autoValueLabel = nullptr;
     QLabel* m_autoDetailLabel = nullptr;
+
+    // Auto Register click -> STL drawn with its transform, in seconds.
+    QGroupBox* m_timeBox = nullptr;
+    QLabel* m_timeValueLabel = nullptr;
+    QLabel* m_timeDetailLabel = nullptr;
 
     QString m_lastStlDir;
     QString m_lastDicomDir;

@@ -36,6 +36,8 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <algorithm>
+#include <numeric>
+#include <random>
 #include <cmath>
 #include <cstdint>
 #include <pcl/filters/impl/extract_indices.hpp>
@@ -257,6 +259,44 @@ static pcl::PointCloud<pcl::PointXYZ>::Ptr keepFinitePoints(
     return out;
 }
 
+// TEASER++'s tuple test (Matcher::calculateCorrespondences, from Fast Global
+// Registration) seeds rand() with the clock, so its correspondences - and in
+// weak-fit cases the final pose, by up to 0.9 mm - changed from run to run
+// (bench 2026-11-27). This is the same test with a fixed seed: triplets of
+// correspondences whose three edge lengths agree within `scale` in both
+// clouds are kept; duplicates are removed, as TEASER does.
+static std::vector<std::pair<int, int>> tupleTestFixedSeed(
+    const std::vector<std::pair<int, int>>& corres, const teaser::PointCloud& src,
+    const teaser::PointCloud& dst, float scale) {
+    const int n = static_cast<int>(corres.size());
+    if (n < 3) {
+        return corres;
+    }
+    std::mt19937 rng(20261127u);
+    auto len = [](const teaser::PointXYZ& a, const teaser::PointXYZ& b) {
+        const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    auto agree = [scale](float li, float lj) { return li * scale < lj && lj < li / scale; };
+    std::vector<std::pair<int, int>> out;
+    const int trials = n * 100;
+    for (int t = 0; t < trials; ++t) {
+        const std::pair<int, int>& c0 = corres[rng() % static_cast<unsigned>(n)];
+        const std::pair<int, int>& c1 = corres[rng() % static_cast<unsigned>(n)];
+        const std::pair<int, int>& c2 = corres[rng() % static_cast<unsigned>(n)];
+        if (agree(len(src[c0.first], src[c1.first]), len(dst[c0.second], dst[c1.second])) &&
+            agree(len(src[c1.first], src[c2.first]), len(dst[c1.second], dst[c2.second])) &&
+            agree(len(src[c2.first], src[c0.first]), len(dst[c2.second], dst[c0.second]))) {
+            out.push_back(c0);
+            out.push_back(c1);
+            out.push_back(c2);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 static teaser::PointCloud convertPclToTeaserCloud(
     const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud) {
     teaser::PointCloud teaserCloud;
@@ -367,13 +407,17 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performTEASER(
     qDebug() << "TEASER FPFH time:" << teaserTimer.restart() << "ms";
 
     teaser::Matcher matcher;
-    std::vector<std::pair<int, int>> correspondences =
-        matcher.calculateCorrespondences(
-            teaserSource, teaserTarget, *sourceFeatures, *targetFeatures,
-            true,    // use absolute millimeter scale
-            true,    // cross-check matches
-            true,    // tuple test ON - the gate in matcher.cc is
-            0.95f);  // (use_tuple_test && tuple_scale != 0), and both hold here
+    // TEASER's matcher does the feature matching and the cross check (its
+    // KD-trees are deterministic); its tuple test is replaced by the
+    // fixed-seed one, because TEASER seeds that test with the clock.
+    std::vector<std::pair<int, int>> correspondences = tupleTestFixedSeed(
+        matcher.calculateCorrespondences(teaserSource, teaserTarget, *sourceFeatures,
+                                         *targetFeatures,
+                                         true,    // use absolute millimeter scale
+                                         true,    // cross-check matches
+                                         false,   // tuple test: done below, fixed seed
+                                         0.95f),
+        teaserSource, teaserTarget, 0.95f);
 
     qDebug() << "TEASER correspondences:"
              << static_cast<int>(correspondences.size());
@@ -843,7 +887,7 @@ Eigen::Matrix4f shiftBy(const Eigen::Matrix4f& T, const Eigen::Vector3f& d) {
 float refineAndScore(const pcl::PointCloud<pcl::PointXYZ>::Ptr& source,
                      const pcl::PointCloud<pcl::PointXYZ>::Ptr& target,
                      const Eigen::Matrix4f& guess, Eigen::Matrix4f& refined,
-                     float& within05) {
+                     float& within05, int iterations = 30) {
     refined = guess;
     within05 = 0.0f;
     if (!source || !target || source->empty() || target->empty()) {
@@ -853,7 +897,7 @@ float refineAndScore(const pcl::PointCloud<pcl::PointXYZ>::Ptr& source,
     icp.setInputSource(source);
     icp.setInputTarget(target);
     icp.setMaxCorrespondenceDistance(4.0);
-    icp.setMaximumIterations(30);
+    icp.setMaximumIterations(iterations);
     icp.setUseReciprocalCorrespondences(true);
     icp.setTransformationEpsilon(1e-6);
     pcl::PointCloud<pcl::PointXYZ> aligned;
@@ -1164,15 +1208,47 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
         candidateNames.push_back("teaser (no labels, unconstrained)");
     }
 
-    // Multi-start: every candidate, plus small turns about the occlusal axis
-    // and shifts in the occlusal plane around it. A rough pose a few mm or
-    // degrees off (too few TEASER correspondences, an arch frame skewed by a
-    // partial crop) otherwise leaves ICP in a nearby wrong minimum: one AJAY
-    // lower input gave 0.59, 1.09 and 1.22 mm median residuals. Each start
-    // is refined by ICP on 1 mm clouds and scored on the CBCT crown tops.
+    // Multi-start: around every candidate, turns about the occlusal axis and
+    // shifts in the occlusal plane. A rough pose a few mm or degrees off (too
+    // few TEASER correspondences, an arch frame skewed by a partial crop)
+    // otherwise leaves ICP in a nearby wrong minimum: one AJAY lower input
+    // gave 0.59, 1.09 and 1.22 mm median residuals. Each start is refined by
+    // ICP on 1 mm clouds and scored on the CBCT crown tops. The grid is
+    // settings.multiStart (dense, every combination, by default).
+    const ImageRegistration::RegistrationSettings::MultiStart& ms = settings.multiStart;
+    auto gridSteps = [](double maxV, double step) {
+        std::vector<float> v;
+        const int k = step > 0.0 ? static_cast<int>(std::floor(maxV / step + 1e-9)) : 0;
+        for (int i = -k; i <= k; ++i) {
+            v.push_back(static_cast<float>(i * step));
+        }
+        return v;
+    };
     std::vector<Eigen::Matrix4f> starts;
     std::vector<QString> startNames;
     for (size_t c = 0; c < candidates.size(); ++c) {
+        if (haveFrames && ms.dense) {
+            // Every combination; the candidate itself is the all-zero one.
+            for (const float deg : gridSteps(ms.turnMaxDeg, ms.turnStepDeg)) {
+                const Eigen::Matrix4f turned =
+                    deg == 0.0f ? candidates[c]
+                                : turnAbout(candidates[c], dstFrame.axisZ, dstFrame.centroid, deg);
+                for (const float along : gridSteps(ms.alongMaxMm, ms.alongStepMm)) {
+                    for (const float across : gridSteps(ms.acrossMaxMm, ms.acrossStepMm)) {
+                        starts.push_back(along == 0.0f && across == 0.0f
+                                             ? turned
+                                             : shiftBy(turned, dstFrame.axisX * along + dstFrame.axisY * across));
+                        startNames.push_back(candidateNames[c] +
+                                             QString(" turned %1 deg, shifted %2 mm along, %3 mm across")
+                                                 .arg(deg)
+                                                 .arg(along)
+                                                 .arg(across));
+                    }
+                }
+            }
+            continue;
+        }
+        // The grid before 2026-11-27: each direction alone.
         starts.push_back(candidates[c]);
         startNames.push_back(candidateNames[c]);
         if (!haveFrames) {
@@ -1196,29 +1272,106 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     float bestWithin = 0.0f;
     QString bestName = "teaser";
     // The starts are independent (each has its own ICP and KD-trees and only
-    // reads the shared clouds), so they run in parallel; the winner is then
-    // picked in start order, exactly as the serial loop did: same pose.
+    // reads the shared clouds), so they run in parallel; every choice is then
+    // made in start order, so the result does not depend on the threads.
     const int nStarts = static_cast<int>(starts.size());
-    std::vector<Eigen::Matrix4f> refinedAll(starts.size());
-    std::vector<float> scoreAll(starts.size()), withinAll(starts.size(), 0.0f);
+    std::vector<int> finalists(starts.size());
+    std::iota(finalists.begin(), finalists.end(), 0);
+    if (ms.dense && ms.screenIterations > 0 && ms.screenKeep > 0 && nStarts > ms.screenKeep) {
+        // Screening: a short ICP from every start; the best screenKeep (by
+        // median, then the share within 0.5 mm, then start order) go on.
+        std::vector<float> sScore(starts.size()), sWithin(starts.size(), 0.0f);
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int s = 0; s < nStarts; ++s) {
-        refinedAll[static_cast<size_t>(s)] = starts[static_cast<size_t>(s)];
-        scoreAll[static_cast<size_t>(s)] =
-            refineAndScore(sourceStart, targetStart, starts[static_cast<size_t>(s)],
-                           refinedAll[static_cast<size_t>(s)], withinAll[static_cast<size_t>(s)]);
+        for (int s = 0; s < nStarts; ++s) {
+            Eigen::Matrix4f r;
+            sScore[static_cast<size_t>(s)] =
+                refineAndScore(sourceStart, targetStart, starts[static_cast<size_t>(s)], r,
+                               sWithin[static_cast<size_t>(s)], ms.screenIterations);
+        }
+        std::stable_sort(finalists.begin(), finalists.end(), [&](int a, int b) {
+            const size_t ia = static_cast<size_t>(a), ib = static_cast<size_t>(b);
+            if (sScore[ia] != sScore[ib]) {
+                return sScore[ia] < sScore[ib];
+            }
+            if (sWithin[ia] != sWithin[ib]) {
+                return sWithin[ia] > sWithin[ib];
+            }
+            return a < b;
+        });
+        finalists.resize(static_cast<size_t>(ms.screenKeep));
+        std::sort(finalists.begin(), finalists.end());  // back to start order
+        qDebug() << "Stage 4 screening:" << nStarts << "starts," << ms.screenIterations
+                 << "ICP iterations each; the best" << ms.screenKeep << "refined fully";
     }
-    for (size_t s = 0; s < starts.size(); ++s) {
-        const float score = scoreAll[s], within = withinAll[s];
+    // The full refinement and score of the finalists; the winner in start
+    // order with the same rule as always.
+    const int nFinal = static_cast<int>(finalists.size());
+    std::vector<Eigen::Matrix4f> refinedAll(finalists.size());
+    std::vector<float> scoreAll(finalists.size()), withinAll(finalists.size(), 0.0f);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int f = 0; f < nFinal; ++f) {
+        const size_t s = static_cast<size_t>(finalists[static_cast<size_t>(f)]);
+        refinedAll[static_cast<size_t>(f)] = starts[s];
+        scoreAll[static_cast<size_t>(f)] =
+            refineAndScore(sourceStart, targetStart, starts[s], refinedAll[static_cast<size_t>(f)],
+                           withinAll[static_cast<size_t>(f)]);
+    }
+    int bestF = -1;
+    for (int f = 0; f < nFinal; ++f) {
+        const size_t i = static_cast<size_t>(f);
+        const float score = scoreAll[i], within = withinAll[i];
         if (score < bestScore - 1e-4f || (std::fabs(score - bestScore) <= 1e-4f && within > bestWithin)) {
             bestScore = score;
             bestWithin = within;
-            bestPose = refinedAll[s];
-            bestName = startNames[s];
+            bestPose = refinedAll[i];
+            bestName = startNames[static_cast<size_t>(finalists[i])];
+            bestF = f;
         }
     }
-    qDebug().noquote() << "Stage 4:" << static_cast<int>(starts.size()) << "starts; chose" << bestName
+    qDebug().noquote() << "Stage 4:" << nStarts << "starts; chose" << bestName
                        << "- median" << bestScore << "mm," << 100.0f * bestWithin << "% within 0.5 mm";
+
+    // How clear the choice was: the best finalist that ends elsewhere (one of
+    // seven points around the STL crowns - the centre and +-30 mm along each
+    // axis - more than 1 mm from where the chosen pose puts it).
+    if (bestF >= 0 && !sourceStart->empty()) {
+        Eigen::Vector3f centre = Eigen::Vector3f::Zero();
+        for (const auto& p : sourceStart->points) {
+            centre += p.getVector3fMap();
+        }
+        centre /= static_cast<float>(sourceStart->size());
+        auto apart = [&](const Eigen::Matrix4f& A, const Eigen::Matrix4f& B) {
+            float worst = 0.0f;
+            for (int k = 0; k < 7; ++k) {
+                Eigen::Vector3f p = centre;
+                if (k > 0) {
+                    p[(k - 1) / 2] += (k % 2 != 0) ? 30.0f : -30.0f;
+                }
+                const Eigen::Vector3f d = (A.block<3, 3>(0, 0) * p + A.block<3, 1>(0, 3)) -
+                                          (B.block<3, 3>(0, 0) * p + B.block<3, 1>(0, 3));
+                worst = std::max(worst, d.norm());
+            }
+            return worst;
+        };
+        int runner = -1;
+        for (int f = 0; f < nFinal; ++f) {
+            const size_t i = static_cast<size_t>(f);
+            if (f == bestF || apart(refinedAll[i], bestPose) <= 1.0f) {
+                continue;
+            }
+            if (runner < 0 || scoreAll[i] < scoreAll[static_cast<size_t>(runner)] - 1e-4f) {
+                runner = f;
+            }
+        }
+        if (runner >= 0) {
+            const size_t i = static_cast<size_t>(runner);
+            qDebug().noquote() << "Stage 4 runner-up" << apart(refinedAll[i], bestPose) << "mm away:"
+                               << startNames[static_cast<size_t>(finalists[i])] << "- median" << scoreAll[i]
+                               << "mm," << 100.0f * withinAll[i] << "% within 0.5 mm";
+        } else {
+            qDebug() << "Stage 4: every finalist ends within 1 mm of the chosen pose.";
+        }
+    }
 
     vtkSmartPointer<vtkMatrix4x4> ransacTransform =
         vtkSmartPointer<vtkMatrix4x4>::New();

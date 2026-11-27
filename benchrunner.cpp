@@ -148,9 +148,22 @@ int runBench(const QStringList &args)
         if (grow.isBool()) {
             s.crowns.locateGrow = grow.toBool();
         }
+        // Multi-start ICP: "start_grid" "old" (default, 27 starts) or "dense"
+        // (2026-11-27 experiment); "screen_iterations" 0 refines every dense start fully.
+        const QJsonValue grid = c.contains("start_grid") ? c.value("start_grid") : root.value("start_grid");
+        if (grid.isString()) {
+            s.multiStart.dense = grid.toString() != "old";
+        }
+        const QJsonValue screen =
+            c.contains("screen_iterations") ? c.value("screen_iterations") : root.value("screen_iterations");
+        if (screen.isDouble()) {
+            s.multiStart.screenIterations = screen.toInt();
+        }
         r["crown_depth_mm"] = s.crowns.crownDepthMm;
         r["teaser_voxel_mm"] = s.teaserVoxelMm;
         r["locate_grow"] = s.crowns.locateGrow;
+        r["start_grid"] = s.multiStart.dense ? "dense" : "old";
+        r["screen_iterations"] = s.multiStart.screenIterations;
         const ImageRegistration::RegistrationResult res = engine.registerStlToImage(input, s);
 
         r["success"] = res.success;

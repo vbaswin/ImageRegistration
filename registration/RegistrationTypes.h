@@ -330,6 +330,31 @@ struct RegistrationSettings {
     // features and TEASER++; the cascaded ICP refines on the full clouds.
     double teaserVoxelMm = 0.6;
 
+    // Stage 4 multi-start ICP. Around each rough pose (the two arch frames
+    // and TEASER), every combination of turns about the CBCT occlusal axis
+    // and shifts along and across the arch. An ICP start converges only from
+    // about +-4 deg and +-2-3 mm (probe 2026-11-27), and with the old grid
+    // (each direction alone: +-4/+-8 deg, +-3 mm) 14 of 22 raw jaws won at
+    // its edge, so the steps stay within the basin and the range is wider.
+    // Every start first gets screenIterations of ICP; the best screenKeep
+    // (by median) then get the full refinement and the score that picks the
+    // pose. screenIterations 0: every start gets the full refinement.
+    // Bench 2026-11-27 (64 jaws): the dense grid changed no residual by more
+    // than 0.02 mm in 60 of 63 jaws, no confidence flag and no export's
+    // agreement with its raw pose; bashir lower took an equal-score fit
+    // 3.4 mm from the Dolphin pose instead of 1.7 mm; +1.5 s. The cascaded
+    // ICP (first gate 10 mm) already pulls nearby starts into the same fit.
+    // So the old grid stays the default; dense = true (bench "start_grid":
+    // "dense") for experiments.
+    struct MultiStart {
+        bool dense = false;
+        double turnMaxDeg = 12.0, turnStepDeg = 4.0;
+        double alongMaxMm = 6.0, alongStepMm = 3.0;
+        double acrossMaxMm = 4.0, acrossStepMm = 2.0;
+        int screenIterations = 10;
+        int screenKeep = 24;
+    } multiStart;
+
     // Stage 5: mutual-support radius.
     double mutualSupportRadiusMm = 1.5;
 

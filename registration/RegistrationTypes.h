@@ -364,6 +364,49 @@ struct RegistrationSettings {
         int screenKeep = 24;
     } multiStart;
 
+    // Stage 4b wide search (2026-11-30). The CBCT crown points (1 mm) are
+    // pulled onto a distance map of the STL crowns from starts all round the
+    // CBCT occlusal axis (every turnStepDeg) and shifted 0, +-shiftMm (per
+    // step, shiftSteps a side) along and across the arch from the centroid
+    // match, the closest keepShare of the points fitted; each fit is scored by
+    // the median CBCT->STL crown distance. The Stage 4 winner and up to
+    // maxFinalists distinct wide fits (more than distinctMm apart, median
+    // within (1 + finalistMargin) x the best) each go through Stage 5 + 6; a
+    // wide fit replaces the Stage 4 fit only when its final median is at
+    // least minFinalGain lower.
+    // Why: a partial CBCT crown set (rajeev lower: front teeth and left
+    // molars) left every Stage 4 start in a fit 20 mm off (median 2.05 mm);
+    // the wide search finds 0.79 mm from any start rotation.
+    // Bench 2026-11-30 (77 jaws): rounding alone moves the final median of
+    // one fit by up to 2 % (95 % of jaws < 0.8 %), and switching on smaller
+    // gains moved bashir lower to its other fit (3.3 mm from the Dolphin pose
+    // instead of 1.7); every switch of 2.4 % or more that has a reference
+    // (Dolphin, the jaw's exports) improved. Of 13 jaws gaining >= 2 %, the
+    // first wide finalist gets 11; the 2nd and 3rd added the phantom and arju
+    // lower (2.1 %, then 0.6 mm from its own exports instead of 0.3), at
+    // ~0.5 s per final. So one finalist.
+    struct WideSearch {
+        bool enabled = true;
+        double turnStepDeg = 20.0;
+        double shiftMm = 10.0;
+        int shiftSteps = 1;
+        double mapVoxelMm = 0.5;
+        double mapMarginMm = 15.0;
+        double keepShare = 0.8;
+        int iterations = 15;
+        double maxTiltDeg = 45.0;  // fits tilted further from the occlusal axis are dropped
+        int maxFinalists = 1;
+        double distinctMm = 1.0;
+        double finalistMargin = 0.5;
+        double minFinalGain = 0.02;  // share of the current choice's final median
+    } wideSearch;
+
+    // Stage 6: true = the same annealed trimmed point-to-plane ICP as PCL's
+    // (same correspondences, rejector, solver and stop rules) with the
+    // KD-trees built once and the nearest-point searches in parallel;
+    // false = PCL's own loop (bench "final_icp": "pcl").
+    bool fastFinalIcp = true;
+
     // Stage 5: mutual-support radius.
     double mutualSupportRadiusMm = 1.5;
 
@@ -394,6 +437,7 @@ struct RegistrationResult {
     vtkSmartPointer<vtkMatrix4x4> transformMatrix = vtkSmartPointer<vtkMatrix4x4>::New();
     std::string stlCropMethod;
     std::string stlCropSummary;
+    std::string searchSummary;  // Stage 4b and the finals, one line
     bool autoResidualValid = false;
     double autoResidualRms = 0.0;        // over the best 50% of points
     double autoResidualP50 = 0.0;        // median, mm
@@ -407,7 +451,7 @@ struct RegistrationResult {
     // STL -> DICOM patient coordinates (LPS). Always a proper rigid motion.
     vtkSmartPointer<vtkMatrix4x4> stlToLps = vtkSmartPointer<vtkMatrix4x4>::New();
 
-    // When false the host applies the result and shows a warning popup.
+    // When false the host applies the result and shows its scores in red.
     bool confident = false;
     std::vector<std::string> reasons;
 

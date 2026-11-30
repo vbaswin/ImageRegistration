@@ -165,6 +165,18 @@ int runBench(const QStringList &args)
         if (screen.isDouble()) {
             s.multiStart.screenIterations = screen.toInt();
         }
+        // Stage 4b wide search (default on) and the Stage 6 ICP: "final_icp"
+        // "fast" (default: one KD-tree per cloud, parallel searches) or "pcl".
+        const QJsonValue wide = c.contains("wide_search") ? c.value("wide_search") : root.value("wide_search");
+        if (wide.isBool()) {
+            s.wideSearch.enabled = wide.toBool();
+        }
+        const QJsonValue finalIcp = c.contains("final_icp") ? c.value("final_icp") : root.value("final_icp");
+        if (finalIcp.isString()) {
+            s.fastFinalIcp = finalIcp.toString() != "pcl";
+        }
+        r["wide_search"] = s.wideSearch.enabled;
+        r["final_icp"] = s.fastFinalIcp ? "fast" : "pcl";
         r["crown_depth_mm"] = s.crowns.crownDepthMm;
         r["teaser_voxel_mm"] = s.teaserVoxelMm;
         r["locate_grow"] = s.crowns.locateGrow;

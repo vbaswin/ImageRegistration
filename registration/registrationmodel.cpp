@@ -19,6 +19,7 @@
 #include <pcl/filters/passthrough.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/ply_io.h>
+#include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/registration/ia_ransac.h>
 #include <pcl/registration/icp.h>
 #include <pcl/search/kdtree.h>
@@ -43,7 +44,10 @@
 #include <pcl/filters/impl/extract_indices.hpp>
 #include <queue>
 #include <unordered_set>
+#include <iomanip>
 #include <limits>
+#include <memory>
+#include <sstream>
 #include <vector>
 #include <vtkIdList.h>
 #include <vtkPoints.h>
@@ -673,6 +677,210 @@ const IcpStage kIcpSchedule[] = {
     {0.8f, 0.40f, true},    // was 0.55
 };
 
+// Each stage as PCL's IterativeClosestPointWithNormals runs it below.
+const int kIcpIterations = 30;
+const double kIcpTransformationEpsilon = 1e-9;
+const unsigned int kIcpTrimMinCorrespondences = 200;
+
+// PCL's float point transform (common/impl/transforms.hpp, Transformer::se3).
+inline Eigen::Vector3f movePoint(const Eigen::Matrix4f& tf, const Eigen::Vector3f& p) {
+    return Eigen::Vector3f(tf(0, 0) * p[0] + tf(0, 1) * p[1] + tf(0, 2) * p[2] + tf(0, 3),
+                           tf(1, 0) * p[0] + tf(1, 1) * p[1] + tf(1, 2) * p[2] + tf(1, 3),
+                           tf(2, 0) * p[0] + tf(2, 1) * p[1] + tf(2, 2) * p[2] + tf(2, 3));
+}
+
+// PCL 1.11 TransformationEstimationPointToPlaneLLS on (moved source point,
+// target point with normal) pairs, in the given order.
+Eigen::Matrix4f pointToPlaneStep(const std::vector<Eigen::Vector3f>& cur,
+                                 const pcl::PointCloud<pcl::PointNormal>& tgt,
+                                 const std::vector<std::pair<int, int>>& pairs) {
+    using Matrix6d = Eigen::Matrix<double, 6, 6>;
+    using Vector6d = Eigen::Matrix<double, 6, 1>;
+    Matrix6d ATA = Matrix6d::Zero();
+    Vector6d ATb = Vector6d::Zero();
+    for (const auto& pr : pairs) {
+        const Eigen::Vector3f& s = cur[static_cast<size_t>(pr.first)];
+        const pcl::PointNormal& t = tgt[static_cast<size_t>(pr.second)];
+        if (!std::isfinite(s[0]) || !std::isfinite(s[1]) || !std::isfinite(s[2]) || !std::isfinite(t.x) ||
+            !std::isfinite(t.y) || !std::isfinite(t.z) || !std::isfinite(t.normal_x) ||
+            !std::isfinite(t.normal_y) || !std::isfinite(t.normal_z)) {
+            continue;
+        }
+        const float sx = s[0], sy = s[1], sz = s[2];
+        const float dx = t.x, dy = t.y, dz = t.z;
+        const float nx = t.normal_x, ny = t.normal_y, nz = t.normal_z;
+        const double a = nz * sy - ny * sz;
+        const double b = nx * sz - nz * sx;
+        const double c = ny * sx - nx * sy;
+        const double n3[3] = {nx, ny, nz};
+        const double row[6] = {a, b, c, n3[0], n3[1], n3[2]};
+        for (int i = 0; i < 6; ++i) {
+            for (int j = i; j < 6; ++j) {
+                ATA(i, j) += row[i] * row[j];
+            }
+        }
+        const double d = nx * dx + ny * dy + nz * dz - nx * sx - ny * sy - nz * sz;
+        for (int i = 0; i < 6; ++i) {
+            ATb(i) += row[i] * d;
+        }
+    }
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j < i; ++j) {
+            ATA(i, j) = ATA(j, i);
+        }
+    }
+    const Vector6d x = static_cast<Vector6d>(ATA.inverse() * ATb);
+    const double alpha = x(0), beta = x(1), gamma = x(2);
+    Eigen::Matrix4f T = Eigen::Matrix4f::Zero();
+    T(0, 0) = static_cast<float>(std::cos(gamma) * std::cos(beta));
+    T(0, 1) = static_cast<float>(-std::sin(gamma) * std::cos(alpha) + std::cos(gamma) * std::sin(beta) * std::sin(alpha));
+    T(0, 2) = static_cast<float>(std::sin(gamma) * std::sin(alpha) + std::cos(gamma) * std::sin(beta) * std::cos(alpha));
+    T(1, 0) = static_cast<float>(std::sin(gamma) * std::cos(beta));
+    T(1, 1) = static_cast<float>(std::cos(gamma) * std::cos(alpha) + std::sin(gamma) * std::sin(beta) * std::sin(alpha));
+    T(1, 2) = static_cast<float>(-std::cos(gamma) * std::sin(alpha) + std::sin(gamma) * std::sin(beta) * std::cos(alpha));
+    T(2, 0) = static_cast<float>(-std::sin(beta));
+    T(2, 1) = static_cast<float>(std::cos(beta) * std::sin(alpha));
+    T(2, 2) = static_cast<float>(std::cos(beta) * std::cos(alpha));
+    T(0, 3) = static_cast<float>(x(3));
+    T(1, 3) = static_cast<float>(x(4));
+    T(2, 3) = static_cast<float>(x(5));
+    T(3, 3) = 1.0f;
+    return T;
+}
+
+// One stage of the annealed trimmed ICP with the same math as PCL 1.11's
+// IterativeClosestPointWithNormals as configured in performICPWithNormals:
+// reciprocal nearest points within `gate`, CorrespondenceRejectorTrimmed (the
+// closest floor(overlap * n), at least 200), point-to-plane LLS on the target
+// normals, the source moved step by step in float, DefaultConvergenceCriteria
+// (30 iterations, transformation epsilon 1e-9, absolute MSE 1e-12, relative
+// MSE off). Two differences, both speed only: the KD-trees are built once per
+// cloud - the reciprocal search asks the source tree, in the source's own
+// frame, for the target point moved back by the current pose, which a rigid
+// motion makes the same question - and the searches run in parallel. Equal
+// distances at the trimming cut are ordered by source index. Returns false
+// (pose unchanged) where PCL's ICP does not converge (< 3 correspondences).
+bool fastIcpStage(const pcl::PointCloud<pcl::PointNormal>& src, const pcl::PointCloud<pcl::PointNormal>& tgt,
+                  const pcl::KdTreeFLANN<pcl::PointNormal>& srcTree,
+                  const pcl::KdTreeFLANN<pcl::PointNormal>& tgtTree, float gate, float overlap,
+                  Eigen::Matrix4f& pose, double& fitness) {
+    const int n = static_cast<int>(src.size());
+    const double maxDistSqr = static_cast<double>(gate) * static_cast<double>(gate);
+    Eigen::Matrix4f T = pose;  // PCL's final_transformation_
+    std::vector<Eigen::Vector3f> cur(static_cast<size_t>(n));
+    const bool identity = pose == Eigen::Matrix4f::Identity();
+    for (int i = 0; i < n; ++i) {
+        const Eigen::Vector3f p = src[static_cast<size_t>(i)].getVector3fMap();
+        cur[static_cast<size_t>(i)] = identity ? p : movePoint(T, p);
+    }
+    std::vector<int> match(static_cast<size_t>(n), -1);
+    std::vector<float> dist(static_cast<size_t>(n), 0.0f);
+    std::vector<std::pair<int, int>> pairs;
+    std::vector<std::pair<float, int>> order;
+    double prevMse = std::numeric_limits<double>::max();
+    int iterations = 0;
+    while (true) {
+        // Source -> target nearest point, then the reciprocal check.
+        const Eigen::Matrix3f Rt = T.block<3, 3>(0, 0).transpose();
+        const Eigen::Vector3f tt = T.block<3, 1>(0, 3);
+#pragma omp parallel
+        {
+            std::vector<int> idx(1), idxBack(1);
+            std::vector<float> sq(1), sqBack(1);
+            pcl::PointNormal q, back;
+#pragma omp for schedule(static)
+            for (int i = 0; i < n; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                match[si] = -1;
+                q.x = cur[si][0];
+                q.y = cur[si][1];
+                q.z = cur[si][2];
+                if (tgtTree.nearestKSearch(q, 1, idx, sq) <= 0 || sq[0] > maxDistSqr) {
+                    continue;
+                }
+                const Eigen::Vector3f b = Rt * (tgt[static_cast<size_t>(idx[0])].getVector3fMap() - tt);
+                back.x = b[0];
+                back.y = b[1];
+                back.z = b[2];
+                if (srcTree.nearestKSearch(back, 1, idxBack, sqBack) <= 0 || sqBack[0] > maxDistSqr ||
+                    idxBack[0] != i) {
+                    continue;
+                }
+                match[si] = idx[0];
+                dist[si] = sq[0];
+            }
+        }
+        order.clear();
+        for (int i = 0; i < n; ++i) {
+            if (match[static_cast<size_t>(i)] >= 0) {
+                order.emplace_back(dist[static_cast<size_t>(i)], i);
+            }
+        }
+        // CorrespondenceRejectorTrimmed.
+        const unsigned int keep = std::max(
+            static_cast<unsigned int>(static_cast<int>(std::floor(overlap * static_cast<float>(order.size())))),
+            kIcpTrimMinCorrespondences);
+        if (keep < order.size()) {
+            std::sort(order.begin(), order.end());
+            order.resize(keep);
+        }
+        if (order.size() < 3) {
+            return false;
+        }
+        pairs.clear();
+        double mse = 0.0;
+        for (const auto& o : order) {
+            pairs.emplace_back(o.second, match[static_cast<size_t>(o.second)]);
+            mse += o.first;
+        }
+        mse /= static_cast<double>(order.size());
+        const Eigen::Matrix4f step = pointToPlaneStep(cur, tgt, pairs);
+        for (auto& p : cur) {
+            p = movePoint(step, p);
+        }
+        T = step * T;
+        ++iterations;
+        // DefaultConvergenceCriteria, in its order and arithmetic.
+        if (iterations >= kIcpIterations) {
+            break;
+        }
+        const double cosAngle = 0.5 * (step.coeff(0, 0) + step.coeff(1, 1) + step.coeff(2, 2) - 1);
+        const double translationSqr = step.coeff(0, 3) * step.coeff(0, 3) + step.coeff(1, 3) * step.coeff(1, 3) +
+                                      step.coeff(2, 3) * step.coeff(2, 3);
+        if (cosAngle >= 1.0 - kIcpTransformationEpsilon && translationSqr <= kIcpTransformationEpsilon) {
+            break;
+        }
+        if (std::abs(mse - prevMse) < 1e-12) {
+            break;
+        }
+        prevMse = mse;
+    }
+    pose = T;
+    // PCL's getFitnessScore(): mean squared distance from every moved source
+    // point to its nearest target point (for the log only).
+    std::vector<float> nearest(static_cast<size_t>(n), 0.0f);
+#pragma omp parallel
+    {
+        std::vector<int> idx(1);
+        std::vector<float> sq(1);
+        pcl::PointNormal q;
+#pragma omp for schedule(static)
+        for (int i = 0; i < n; ++i) {
+            const Eigen::Vector3f p = movePoint(T, src[static_cast<size_t>(i)].getVector3fMap());
+            q.x = p[0];
+            q.y = p[1];
+            q.z = p[2];
+            nearest[static_cast<size_t>(i)] = tgtTree.nearestKSearch(q, 1, idx, sq) > 0 ? sq[0] : 0.0f;
+        }
+    }
+    double sum = 0.0;
+    for (const float v : nearest) {
+        sum += v;
+    }
+    fitness = n > 0 ? sum / n : std::numeric_limits<double>::max();
+    return true;
+}
+
 }  // namespace
 
 vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performICPWithNormals(
@@ -680,7 +888,7 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performICPWithNormals(
     pcl::PointCloud<pcl::PointNormal>::Ptr coarseTargetNormals,
     pcl::PointCloud<pcl::PointNormal>::Ptr fineSourceNormals,
     pcl::PointCloud<pcl::PointNormal>::Ptr fineTargetNormals,
-    vtkSmartPointer<vtkMatrix4x4> ransacTransform) {
+    vtkSmartPointer<vtkMatrix4x4> ransacTransform, bool fast) {
     Eigen::Matrix4f pose = Eigen::Matrix4f::Identity();
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 4; ++j) {
@@ -688,7 +896,18 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performICPWithNormals(
         }
     }
 
-    qDebug() << "=== Annealed trimmed ICP ===";
+    // Fast path: one KD-tree per cloud, built when first needed.
+    std::unique_ptr<pcl::KdTreeFLANN<pcl::PointNormal>> trees[4];
+    auto treeOf = [&](int k, const pcl::PointCloud<pcl::PointNormal>::Ptr& cloud)
+        -> const pcl::KdTreeFLANN<pcl::PointNormal>& {
+        if (!trees[k]) {
+            trees[k].reset(new pcl::KdTreeFLANN<pcl::PointNormal>());
+            trees[k]->setInputCloud(cloud);
+        }
+        return *trees[k];
+    };
+
+    qDebug() << "=== Annealed trimmed ICP ===" << (fast ? "(one tree per cloud, parallel searches)" : "(PCL)");
     for (const IcpStage& stage : kIcpSchedule) {
         pcl::PointCloud<pcl::PointNormal>::Ptr src =
             stage.useFine ? fineSourceNormals : coarseSourceNormals;
@@ -698,19 +917,32 @@ vtkSmartPointer<vtkMatrix4x4> RegistrationModel::performICPWithNormals(
             continue;
         }
 
+        if (fast) {
+            const int k = stage.useFine ? 2 : 0;
+            double fitness = 0.0;
+            if (!fastIcpStage(*src, *tgt, treeOf(k, src), treeOf(k + 1, tgt), stage.gate, stage.overlap, pose,
+                              fitness)) {
+                qWarning() << "  gate" << stage.gate << "did not converge - keeping the previous pose";
+                continue;
+            }
+            qDebug() << "  gate" << stage.gate << "overlap" << stage.overlap
+                     << (stage.useFine ? "fine" : "coarse") << "-> fitness" << fitness;
+            continue;
+        }
+
         pcl::IterativeClosestPointWithNormals<pcl::PointNormal, pcl::PointNormal>
             icp;
         icp.setInputSource(src);
         icp.setInputTarget(tgt);
         icp.setMaxCorrespondenceDistance(stage.gate);
-        icp.setMaximumIterations(30);
+        icp.setMaximumIterations(kIcpIterations);
         icp.setUseReciprocalCorrespondences(true);
-        icp.setTransformationEpsilon(1e-9);
+        icp.setTransformationEpsilon(kIcpTransformationEpsilon);
 
         pcl::registration::CorrespondenceRejectorTrimmed::Ptr trim(
             new pcl::registration::CorrespondenceRejectorTrimmed);
         trim->setOverlapRatio(stage.overlap);
-        trim->setMinCorrespondences(200);
+        trim->setMinCorrespondences(kIcpTrimMinCorrespondences);
         icp.addCorrespondenceRejector(trim);
 
         pcl::PointCloud<pcl::PointNormal> aligned;
@@ -928,6 +1160,272 @@ float refineAndScore(const pcl::PointCloud<pcl::PointXYZ>::Ptr& source,
     }
     within05 = static_cast<float>(closeCount) / static_cast<float>(d.size());
     std::nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
+    return d[d.size() / 2];
+}
+
+// The largest distance between where poses A and B put seven points around
+// `centre` (the centre and +-30 mm along each axis), which spans an arch.
+float apartMm(const Eigen::Matrix4f& A, const Eigen::Matrix4f& B, const Eigen::Vector3f& centre) {
+    float worst = 0.0f;
+    for (int k = 0; k < 7; ++k) {
+        Eigen::Vector3f p = centre;
+        if (k > 0) {
+            p[(k - 1) / 2] += (k % 2 != 0) ? 30.0f : -30.0f;
+        }
+        const Eigen::Vector3f d = (A.block<3, 3>(0, 0) * p + A.block<3, 1>(0, 3)) -
+                                  (B.block<3, 3>(0, 0) * p + B.block<3, 1>(0, 3));
+        worst = std::max(worst, d.norm());
+    }
+    return worst;
+}
+
+// Euclidean distance (mm) from every node of a grid to the nearest node that
+// holds an STL crown point (Felzenszwalb-Huttenlocher, exact on the grid),
+// sampled trilinearly together with its gradient. Stage 4b fits on it: no
+// nearest-point search per point and step.
+struct DistanceMap {
+    Eigen::Vector3f lo = Eigen::Vector3f::Zero();
+    float h = 0.5f;
+    int nx = 0, ny = 0, nz = 0;
+    std::vector<float> d;
+
+    size_t at(int x, int y, int z) const {
+        return (static_cast<size_t>(z) * static_cast<size_t>(ny) + static_cast<size_t>(y)) *
+                   static_cast<size_t>(nx) + static_cast<size_t>(x);
+    }
+
+    // One line of squared distances (in voxels), in place.
+    static void line(float* base, size_t stride, int n, std::vector<double>& f, std::vector<double>& out,
+                     std::vector<int>& v, std::vector<double>& z) {
+        for (int i = 0; i < n; ++i) {
+            f[static_cast<size_t>(i)] = base[static_cast<size_t>(i) * stride];
+        }
+        int k = 0;
+        v[0] = 0;
+        z[0] = -std::numeric_limits<double>::infinity();
+        z[1] = std::numeric_limits<double>::infinity();
+        for (int q = 1; q < n; ++q) {
+            auto cut = [&](int r) {
+                return ((f[static_cast<size_t>(q)] + static_cast<double>(q) * q) -
+                        (f[static_cast<size_t>(r)] + static_cast<double>(r) * r)) /
+                       (2.0 * q - 2.0 * r);
+            };
+            double s = cut(v[static_cast<size_t>(k)]);
+            while (s <= z[static_cast<size_t>(k)]) {
+                --k;
+                s = cut(v[static_cast<size_t>(k)]);
+            }
+            ++k;
+            v[static_cast<size_t>(k)] = q;
+            z[static_cast<size_t>(k)] = s;
+            z[static_cast<size_t>(k) + 1] = std::numeric_limits<double>::infinity();
+        }
+        k = 0;
+        for (int q = 0; q < n; ++q) {
+            while (z[static_cast<size_t>(k) + 1] < q) {
+                ++k;
+            }
+            const double dq = static_cast<double>(q - v[static_cast<size_t>(k)]);
+            out[static_cast<size_t>(q)] = dq * dq + f[static_cast<size_t>(v[static_cast<size_t>(k)])];
+        }
+        for (int i = 0; i < n; ++i) {
+            base[static_cast<size_t>(i) * stride] = static_cast<float>(out[static_cast<size_t>(i)]);
+        }
+    }
+
+    bool build(const pcl::PointCloud<pcl::PointXYZ>& pts, float voxel, float margin) {
+        Eigen::Vector3f mn = Eigen::Vector3f::Constant(std::numeric_limits<float>::max());
+        Eigen::Vector3f mx = -mn;
+        for (const auto& p : pts.points) {
+            const Eigen::Vector3f v = p.getVector3fMap();
+            if (v.allFinite()) {
+                mn = mn.cwiseMin(v);
+                mx = mx.cwiseMax(v);
+            }
+        }
+        if (voxel <= 0.0f || !(mn.array() <= mx.array()).all()) {
+            return false;
+        }
+        h = voxel;
+        lo = mn - Eigen::Vector3f::Constant(margin);
+        const Eigen::Vector3f ext = mx - mn + Eigen::Vector3f::Constant(2.0f * margin);
+        nx = static_cast<int>(std::ceil(ext.x() / h)) + 1;
+        ny = static_cast<int>(std::ceil(ext.y() / h)) + 1;
+        nz = static_cast<int>(std::ceil(ext.z() / h)) + 1;
+        const size_t total = static_cast<size_t>(nx) * static_cast<size_t>(ny) * static_cast<size_t>(nz);
+        if (total > static_cast<size_t>(64) * 1024 * 1024) {
+            return false;  // > 256 MB: not a crown crop
+        }
+        d.assign(total, 1.0e10f);
+        for (const auto& p : pts.points) {
+            const Eigen::Vector3f v = (p.getVector3fMap() - lo) / h;
+            if (!v.allFinite()) {
+                continue;
+            }
+            const int x = static_cast<int>(std::lround(v.x()));
+            const int y = static_cast<int>(std::lround(v.y()));
+            const int z = static_cast<int>(std::lround(v.z()));
+            if (x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz) {
+                d[at(x, y, z)] = 0.0f;
+            }
+        }
+        const int dims[3] = {nx, ny, nz};
+        const size_t strides[3] = {1, static_cast<size_t>(nx), static_cast<size_t>(nx) * static_cast<size_t>(ny)};
+        for (int axis = 0; axis < 3; ++axis) {
+            const int n = dims[axis];
+            const int u = dims[(axis + 1) % 3], w = dims[(axis + 2) % 3];
+            const size_t su = strides[(axis + 1) % 3], sw = strides[(axis + 2) % 3];
+            const int lines = u * w;
+#pragma omp parallel
+            {
+                std::vector<double> f(static_cast<size_t>(n)), out(static_cast<size_t>(n));
+                std::vector<double> z(static_cast<size_t>(n) + 1);
+                std::vector<int> v(static_cast<size_t>(n));
+#pragma omp for schedule(static)
+                for (int L = 0; L < lines; ++L) {
+                    const size_t start = static_cast<size_t>(L % u) * su + static_cast<size_t>(L / u) * sw;
+                    line(d.data() + start, strides[axis], n, f, out, v, z);
+                }
+            }
+        }
+        const int count = static_cast<int>(total);
+#pragma omp parallel for schedule(static)
+        for (int i = 0; i < count; ++i) {
+            d[static_cast<size_t>(i)] = std::sqrt(d[static_cast<size_t>(i)]) * h;
+        }
+        return true;
+    }
+
+    // Trilinear distance and its gradient at p; false outside the grid.
+    bool sample(const Eigen::Vector3f& p, float& dist, Eigen::Vector3f& grad) const {
+        const float fx = (p.x() - lo.x()) / h, fy = (p.y() - lo.y()) / h, fz = (p.z() - lo.z()) / h;
+        if (!(fx >= 0.0f && fy >= 0.0f && fz >= 0.0f && fx < nx - 1 && fy < ny - 1 && fz < nz - 1)) {
+            return false;
+        }
+        const int x = static_cast<int>(fx), y = static_cast<int>(fy), z = static_cast<int>(fz);
+        const float tx = fx - x, ty = fy - y, tz = fz - z;
+        const size_t sy = static_cast<size_t>(nx), sz = static_cast<size_t>(nx) * static_cast<size_t>(ny);
+        const size_t i0 = at(x, y, z);
+        const float c000 = d[i0], c100 = d[i0 + 1], c010 = d[i0 + sy], c110 = d[i0 + sy + 1];
+        const float c001 = d[i0 + sz], c101 = d[i0 + sz + 1], c011 = d[i0 + sz + sy], c111 = d[i0 + sz + sy + 1];
+        const float c00 = c000 + (c100 - c000) * tx, c10 = c010 + (c110 - c010) * tx;
+        const float c01 = c001 + (c101 - c001) * tx, c11 = c011 + (c111 - c011) * tx;
+        const float c0 = c00 + (c10 - c00) * ty, c1 = c01 + (c11 - c01) * ty;
+        dist = c0 + (c1 - c0) * tz;
+        grad.x() = ((c100 - c000) * (1 - ty) * (1 - tz) + (c110 - c010) * ty * (1 - tz) +
+                    (c101 - c001) * (1 - ty) * tz + (c111 - c011) * ty * tz) / h;
+        grad.y() = ((c010 - c000) * (1 - tx) * (1 - tz) + (c110 - c100) * tx * (1 - tz) +
+                    (c011 - c001) * (1 - tx) * tz + (c111 - c101) * tx * tz) / h;
+        grad.z() = (c1 - c0) / h;
+        return true;
+    }
+};
+
+// The CBCT points Q (CBCT frame) pulled onto the distance map of the STL
+// crowns from `start` (STL -> CBCT): Gauss-Newton on the map distance of the
+// closest keepShare of the points that lie on the map, the points moved into
+// the STL frame and turned about their centroid, steps capped at 10 deg and
+// 5 mm. Returns the pose STL -> CBCT.
+Eigen::Matrix4f fitToMap(const DistanceMap& map, const std::vector<Eigen::Vector3f>& Q, const Eigen::Matrix4f& start,
+                         int iterations, float keepShare) {
+    Eigen::Matrix3f Ri = start.block<3, 3>(0, 0).transpose();
+    Eigen::Vector3f ti = -Ri * start.block<3, 1>(0, 3);
+    const size_t n = Q.size();
+    std::vector<Eigen::Vector3f> P(n), G(n);
+    std::vector<float> D(n), onMap;
+    std::vector<char> ok(n, 0);
+    const double maxTurn = 10.0 * 3.14159265358979 / 180.0, maxMove = 5.0;
+    for (int it = 0; it < iterations; ++it) {
+        onMap.clear();
+        Eigen::Vector3f c = Eigen::Vector3f::Zero();
+        for (size_t i = 0; i < n; ++i) {
+            P[i] = Ri * Q[i] + ti;
+            ok[i] = map.sample(P[i], D[i], G[i]) ? 1 : 0;
+            if (ok[i] != 0) {
+                onMap.push_back(D[i]);
+                c += P[i];
+            }
+        }
+        if (onMap.size() < std::max<size_t>(30, n / 4)) {
+            break;
+        }
+        c /= static_cast<float>(onMap.size());
+        const size_t k = static_cast<size_t>(std::floor(keepShare * static_cast<float>(onMap.size() - 1)));
+        std::nth_element(onMap.begin(), onMap.begin() + static_cast<std::ptrdiff_t>(k), onMap.end());
+        const float cut = onMap[k];
+        Eigen::Matrix<double, 6, 6> A = Eigen::Matrix<double, 6, 6>::Zero();
+        Eigen::Matrix<double, 6, 1> b = Eigen::Matrix<double, 6, 1>::Zero();
+        for (size_t i = 0; i < n; ++i) {
+            if (ok[i] == 0 || D[i] > cut) {
+                continue;
+            }
+            const Eigen::Vector3d g = G[i].cast<double>();
+            const Eigen::Vector3d p = (P[i] - c).cast<double>();
+            Eigen::Matrix<double, 6, 1> J;
+            J << p.cross(g), g;
+            A.noalias() += J * J.transpose();
+            b.noalias() += J * static_cast<double>(D[i]);
+        }
+        A.diagonal().array() += 1e-9 + 1e-6 * A.diagonal().array();
+        const Eigen::Matrix<double, 6, 1> x = A.ldlt().solve(-b);
+        Eigen::Vector3d w = x.head<3>(), v = x.tail<3>();
+        if (!w.allFinite() || !v.allFinite()) {
+            break;
+        }
+        if (w.norm() > maxTurn) {
+            w *= maxTurn / w.norm();
+        }
+        if (v.norm() > maxMove) {
+            v *= maxMove / v.norm();
+        }
+        const double ang = w.norm();
+        Eigen::Matrix3d turn = Eigen::Matrix3d::Identity();
+        if (ang > 1e-12) {
+            turn = Eigen::AngleAxisd(ang, w / ang).toRotationMatrix();
+        }
+        const Eigen::Matrix3f dR = turn.cast<float>();
+        Ri = dR * Ri;
+        ti = dR * (ti - c) + c + v.cast<float>();
+        if (ang < 1e-6 && v.norm() < 1e-4) {
+            break;
+        }
+    }
+    Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
+    T.block<3, 3>(0, 0) = Ri.transpose();
+    T.block<3, 1>(0, 3) = -(Ri.transpose() * ti);
+    return T;
+}
+
+// Median distance from the CBCT points Q (CBCT frame) to the nearest STL crown
+// point (`tree`, STL frame) at pose T (STL -> CBCT), as the residual report
+// measures it, and the share within 0.5 mm.
+float exactScore(const pcl::KdTreeFLANN<pcl::PointXYZ>& tree, const std::vector<Eigen::Vector3f>& Q,
+                 const Eigen::Matrix4f& T, float& within05) {
+    const Eigen::Matrix3f Rt = T.block<3, 3>(0, 0).transpose();
+    const Eigen::Vector3f t = T.block<3, 1>(0, 3);
+    std::vector<float> d;
+    d.reserve(Q.size());
+    std::vector<int> idx(1);
+    std::vector<float> sq(1);
+    pcl::PointXYZ p;
+    size_t closeCount = 0;
+    for (const auto& q : Q) {
+        const Eigen::Vector3f b = Rt * (q - t);
+        p.x = b.x();
+        p.y = b.y();
+        p.z = b.z();
+        if (tree.nearestKSearch(p, 1, idx, sq) > 0) {
+            const float v = std::sqrt(sq[0]);
+            d.push_back(v);
+            closeCount += v < 0.5f ? 1 : 0;
+        }
+    }
+    within05 = 0.0f;
+    if (d.empty()) {
+        return std::numeric_limits<float>::max();
+    }
+    within05 = static_cast<float>(closeCount) / static_cast<float>(d.size());
+    std::nth_element(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(d.size() / 2), d.end());
     return d[d.size() / 2];
 }
 
@@ -1331,28 +1829,18 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
     qDebug().noquote() << "Stage 4:" << nStarts << "starts; chose" << bestName
                        << "- median" << bestScore << "mm," << 100.0f * bestWithin << "% within 0.5 mm";
 
-    // How clear the choice was: the best finalist that ends elsewhere (one of
-    // seven points around the STL crowns - the centre and +-30 mm along each
-    // axis - more than 1 mm from where the chosen pose puts it).
+    // Poses are compared by where they put seven points around the STL crowns
+    // (the centre and +-30 mm along each axis).
+    Eigen::Vector3f centre = Eigen::Vector3f::Zero();
+    for (const auto& p : sourceStart->points) {
+        centre += p.getVector3fMap();
+    }
+    centre /= static_cast<float>(std::max<size_t>(1, sourceStart->size()));
+    auto apart = [&centre](const Eigen::Matrix4f& A, const Eigen::Matrix4f& B) { return apartMm(A, B, centre); };
+
+    // How clear the choice was: the best finalist that ends more than 1 mm
+    // from the chosen pose.
     if (bestF >= 0 && !sourceStart->empty()) {
-        Eigen::Vector3f centre = Eigen::Vector3f::Zero();
-        for (const auto& p : sourceStart->points) {
-            centre += p.getVector3fMap();
-        }
-        centre /= static_cast<float>(sourceStart->size());
-        auto apart = [&](const Eigen::Matrix4f& A, const Eigen::Matrix4f& B) {
-            float worst = 0.0f;
-            for (int k = 0; k < 7; ++k) {
-                Eigen::Vector3f p = centre;
-                if (k > 0) {
-                    p[(k - 1) / 2] += (k % 2 != 0) ? 30.0f : -30.0f;
-                }
-                const Eigen::Vector3f d = (A.block<3, 3>(0, 0) * p + A.block<3, 1>(0, 3)) -
-                                          (B.block<3, 3>(0, 0) * p + B.block<3, 1>(0, 3));
-                worst = std::max(worst, d.norm());
-            }
-            return worst;
-        };
         int runner = -1;
         for (int f = 0; f < nFinal; ++f) {
             const size_t i = static_cast<size_t>(f);
@@ -1373,82 +1861,188 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
         }
     }
 
-    vtkSmartPointer<vtkMatrix4x4> ransacTransform =
-        vtkSmartPointer<vtkMatrix4x4>::New();
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
-            ransacTransform->SetElement(i, j, bestPose(i, j));
+    // ---------- Stage 4b: wide search ----------
+    // The Stage 4 fit and the best distinct fits of a search all round the
+    // occlusal axis, on a distance map of the STL crowns, each go through
+    // Stage 5 + 6; the lowest final median residual wins
+    // (RegistrationSettings::WideSearch).
+    qDebug() << "Stage 4b: wide search" << stepTimer.restart();
+    struct Entrant {
+        Eigen::Matrix4f start;
+        std::string name;
+        float median = 0.0f, within = 0.0f;  // at the start: CBCT points (1 mm) -> STL crowns
+    };
+    std::vector<Entrant> entrants;
+    const ImageRegistration::RegistrationSettings::WideSearch& ws = settings.wideSearch;
+    int nWide = 0;
+    {
+        pcl::KdTreeFLANN<pcl::PointXYZ> crownTree;
+        crownTree.setInputCloud(croppedSource);
+        std::vector<Eigen::Vector3f> Q;
+        Q.reserve(targetStart->size());
+        for (const auto& p : targetStart->points) {
+            if (p.getVector3fMap().allFinite()) {
+                Q.push_back(p.getVector3fMap());
+            }
+        }
+        Entrant stage4{bestPose, "the Stage 4 fit"};
+        stage4.median = exactScore(crownTree, Q, bestPose, stage4.within);
+        entrants.push_back(stage4);
+
+        DistanceMap map;
+        if (ws.enabled && haveFrames && Q.size() >= 30 &&
+            map.build(*croppedSource, static_cast<float>(ws.mapVoxelMm), static_cast<float>(ws.mapMarginMm))) {
+            Eigen::Vector3f cQ = Eigen::Vector3f::Zero(), cS = Eigen::Vector3f::Zero();
+            for (const auto& q : Q) {
+                cQ += q;
+            }
+            cQ /= static_cast<float>(Q.size());
+            size_t nS = 0;
+            for (const auto& p : croppedSource->points) {
+                if (p.getVector3fMap().allFinite()) {
+                    cS += p.getVector3fMap();
+                    ++nS;
+                }
+            }
+            cS /= static_cast<float>(std::max<size_t>(1, nS));
+            // Turns about the CBCT occlusal axis from the Stage 4 rotation (a
+            // full circle, so its own heading does not matter), the CBCT crown
+            // centre on the STL crown centre, shifted along and across the arch.
+            const Eigen::Vector3f up = dstFrame.axisZ;
+            const Eigen::Matrix3f base = bestPose.block<3, 3>(0, 0);
+            const int turns = std::max(1, static_cast<int>(std::lround(360.0 / std::max(1.0, ws.turnStepDeg))));
+            std::vector<float> shifts;
+            for (int s = -ws.shiftSteps; s <= ws.shiftSteps; ++s) {
+                shifts.push_back(static_cast<float>(s * ws.shiftMm));
+            }
+            std::vector<Eigen::Matrix4f> starts4b;
+            std::vector<std::string> names4b;
+            for (int k = 0; k < turns; ++k) {
+                const float deg = 360.0f * static_cast<float>(k) / static_cast<float>(turns);
+                const Eigen::Matrix3f R =
+                    Eigen::AngleAxisf(deg * 3.14159265f / 180.0f, up).toRotationMatrix() * base;
+                for (const float along : shifts) {
+                    for (const float across : shifts) {
+                        Eigen::Matrix4f T = Eigen::Matrix4f::Identity();
+                        T.block<3, 3>(0, 0) = R;
+                        T.block<3, 1>(0, 3) = cQ + dstFrame.axisX * along + dstFrame.axisY * across - R * cS;
+                        starts4b.push_back(T);
+                        std::ostringstream nm;
+                        nm << "a wide fit (turned " << deg << " deg, shifted " << along << " mm along, " << across
+                           << " mm across)";
+                        names4b.push_back(nm.str());
+                    }
+                }
+            }
+            nWide = static_cast<int>(starts4b.size());
+            std::vector<Eigen::Matrix4f> fit4b(starts4b.size());
+            std::vector<float> median4b(starts4b.size(), std::numeric_limits<float>::max());
+            std::vector<float> within4b(starts4b.size(), 0.0f);
+            const float minUp = static_cast<float>(std::cos(ws.maxTiltDeg * 3.14159265358979 / 180.0));
+            const Eigen::Vector3f stlUpUnit = stlUp.normalized();
+            // Independent starts (each only reads the map, the tree and Q), so
+            // in parallel; every choice below is made in start order.
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int s = 0; s < nWide; ++s) {
+                const size_t i = static_cast<size_t>(s);
+                fit4b[i] = fitToMap(map, Q, starts4b[i], ws.iterations, static_cast<float>(ws.keepShare));
+                if ((fit4b[i].block<3, 3>(0, 0) * stlUpUnit).dot(up) >= minUp) {
+                    median4b[i] = exactScore(crownTree, Q, fit4b[i], within4b[i]);
+                }
+            }
+            std::vector<int> order(starts4b.size());
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                const size_t ia = static_cast<size_t>(a), ib = static_cast<size_t>(b);
+                if (median4b[ia] != median4b[ib]) {
+                    return median4b[ia] < median4b[ib];
+                }
+                return within4b[ia] > within4b[ib];
+            });
+            const float bestWide = median4b[static_cast<size_t>(order.front())];
+            const float bestMedian = std::min(stage4.median, bestWide);
+            int added = 0;
+            for (const int s : order) {
+                const size_t i = static_cast<size_t>(s);
+                if (added >= ws.maxFinalists || median4b[i] == std::numeric_limits<float>::max() ||
+                    median4b[i] > (1.0 + ws.finalistMargin) * bestMedian) {
+                    break;
+                }
+                bool distinct = true;
+                for (const Entrant& e : entrants) {
+                    if (apart(fit4b[i], e.start) <= ws.distinctMm) {
+                        distinct = false;
+                        break;
+                    }
+                }
+                if (!distinct) {
+                    continue;
+                }
+                Entrant e{fit4b[i], names4b[i]};
+                e.median = median4b[i];
+                e.within = within4b[i];
+                entrants.push_back(e);
+                ++added;
+            }
+            qDebug().noquote() << "Stage 4b:" << nWide << "wide starts, best median" << bestWide
+                               << "mm (the Stage 4 fit" << stage4.median << "mm);" << added
+                               << "distinct wide fit(s) go on";
         }
     }
 
-    // ---------- Stage 5: mutual-support re-crop ----------
-    qDebug() << "Stage 5: mutual support" << stepTimer.restart();
-    pcl::PointCloud<pcl::PointXYZ>::Ptr mutualSource;
-    pcl::PointCloud<pcl::PointXYZ>::Ptr mutualTarget;
-    mutualSupportFilter(croppedSource, coarseTarget, ransacTransform,
-                        static_cast<float>(settings.mutualSupportRadiusMm),
-                        mutualSource, mutualTarget);
-    saveDiagnosticPointCloud(diagnosticPath("mutual_source.ply"), *mutualSource);
-    saveDiagnosticPointCloud(diagnosticPath("mutual_target.ply"), *mutualTarget);
-
-    // ---------- Stage 6: cascaded ICP ----------
-    // Both stages now read the SAME mutually-supported region: the magnet gets
-    // it decimated, the lock gets it at full resolution. The old code fed the
-    // narrow 3 mm crop to the coarse magnet and the wide 8 mm crop to the fine
-    // lock, which was backwards.
-    qDebug() << "Stage 6: normals" << stepTimer.restart();
-    const float highFidelityNormalRadius = 1.5f;
-    auto fineSourceNormals =
-        estimateNormals(mutualSource, highFidelityNormalRadius);
-    auto fineTargetNormals =
-        estimateNormals(mutualTarget, highFidelityNormalRadius);
-
-    const float coarseLeafSize = 1.0f;
-    auto coarseSourceNormals =
-        estimateNormals(downsampleCloud(mutualSource, coarseLeafSize), 2.0f);
-    auto coarseTargetNormals =
-        estimateNormals(downsampleCloud(mutualTarget, coarseLeafSize), 2.0f);
-
-    qDebug() << "Stage 6: cascaded ICP" << stepTimer.restart();
-    vtkSmartPointer<vtkMatrix4x4> absoluteLockedTransform =
-        performICPWithNormals(coarseSourceNormals, coarseTargetNormals,
-                              fineSourceNormals, fineTargetNormals,
-                              ransacTransform);
-
-    result.transformMatrix->DeepCopy(absoluteLockedTransform);
-    result.success = true;
-    result.message = "Registration completed.";
-    if (!crownReport.plausible) {
-        // The pose is still returned - it may well be fine - but the operator
-        // should know the source cloud was not a clean set of crowns.
-        result.message += " Warning: STL crown extraction looks wrong [" +
-                          crownReport.method + ": " + crownReport.summary +
-                          "]. Check the scan and the diagnostic crop.";
-    } else if (crownReport.fellBack) {
-        result.message += " Note: the classical STL crown crop could not process "
-                          "this scan, so the legacy crop was used [" +
-                          crownReport.summary + "].";
-    }
-    result.stlCropMethod = crownReport.method;
-    result.stlCropSummary = crownReport.summary;
-
-    // ---- residual report ----
-    // TARGET -> SOURCE. The other direction is still the less useful one: the
-    // STL crop now cuts at the gingival margin while the CBCT crop cuts at the
-    // alveolar crest, a millimetre or two deeper, so some source points have no
-    // counterpart by construction and would only inflate the tail.
-    {
-        Eigen::Matrix4f finalPose = Eigen::Matrix4f::Identity();
+    // ---------- Stage 5 + 6 for every entrant ----------
+    struct FinalFit {
+        Eigen::Matrix4f pose = Eigen::Matrix4f::Identity();
+        bool valid = false;
+        double rms = 0.0, p50 = 0.0, within05 = 0.0;
+        int points = 0;
+        pcl::PointCloud<pcl::PointXYZ>::Ptr mutualSource, mutualTarget;
+    };
+    auto finish = [&](const Eigen::Matrix4f& start) {
+        FinalFit out;
+        vtkSmartPointer<vtkMatrix4x4> startTransform = vtkSmartPointer<vtkMatrix4x4>::New();
         for (int i = 0; i < 4; ++i) {
             for (int j = 0; j < 4; ++j) {
-                finalPose(i, j) =
-                    static_cast<float>(absoluteLockedTransform->GetElement(i, j));
+                startTransform->SetElement(i, j, start(i, j));
             }
         }
 
-        pcl::PointCloud<pcl::PointXYZ>::Ptr placed(
-            new pcl::PointCloud<pcl::PointXYZ>());
-        pcl::transformPointCloud(*croppedSource, *placed, finalPose);
+        // Stage 5: mutual-support re-crop.
+        qDebug() << "Stage 5: mutual support" << stepTimer.restart();
+        mutualSupportFilter(croppedSource, coarseTarget, startTransform,
+                            static_cast<float>(settings.mutualSupportRadiusMm), out.mutualSource,
+                            out.mutualTarget);
+
+        // Stage 6: cascaded ICP. Both stages read the SAME mutually-supported
+        // region: the magnet gets it decimated, the lock gets it at full
+        // resolution. The old code fed the narrow 3 mm crop to the coarse
+        // magnet and the wide 8 mm crop to the fine lock, which was backwards.
+        qDebug() << "Stage 6: normals" << stepTimer.restart();
+        const float highFidelityNormalRadius = 1.5f;
+        auto fineSourceNormals = estimateNormals(out.mutualSource, highFidelityNormalRadius);
+        auto fineTargetNormals = estimateNormals(out.mutualTarget, highFidelityNormalRadius);
+        const float coarseLeafSize = 1.0f;
+        auto coarseSourceNormals = estimateNormals(downsampleCloud(out.mutualSource, coarseLeafSize), 2.0f);
+        auto coarseTargetNormals = estimateNormals(downsampleCloud(out.mutualTarget, coarseLeafSize), 2.0f);
+
+        qDebug() << "Stage 6: cascaded ICP" << stepTimer.restart();
+        vtkSmartPointer<vtkMatrix4x4> locked =
+            performICPWithNormals(coarseSourceNormals, coarseTargetNormals, fineSourceNormals,
+                                  fineTargetNormals, startTransform, settings.fastFinalIcp);
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                out.pose(i, j) = static_cast<float>(locked->GetElement(i, j));
+            }
+        }
+
+        // ---- residual report ----
+        // TARGET -> SOURCE. The other direction is still the less useful one:
+        // the STL crop now cuts at the gingival margin while the CBCT crop cuts
+        // at the alveolar crest, a millimetre or two deeper, so some source
+        // points have no counterpart by construction and would only inflate
+        // the tail.
+        pcl::PointCloud<pcl::PointXYZ>::Ptr placed(new pcl::PointCloud<pcl::PointXYZ>());
+        pcl::transformPointCloud(*croppedSource, *placed, out.pose);
 
         pcl::search::KdTree<pcl::PointXYZ> tree;
         tree.setInputCloud(placed);
@@ -1483,25 +2077,102 @@ ImageRegistration::RegistrationResult RegistrationModel::computeTransform(
                      << "% <1.0mm" << (100.0 * u10 / res.size()) << "%";
 
             // Trimmed to the best half. Roughly half the CBCT crown surface has
-            // no counterpart in an intraoral scan at all - subgingival below the
-            // gum margin, and interproximal where the scanner cannot reach into
-            // a tight contact - so an untrimmed RMS mostly measures that rather
-            // than registration error.
+            // no counterpart in an intraoral scan at all - subgingival below
+            // the gum margin, and interproximal where the scanner cannot reach
+            // into a tight contact - so an untrimmed RMS mostly measures that
+            // rather than registration error.
             const size_t half = std::max<size_t>(1, res.size() / 2);
             double sumHalf = 0.0;
             for (size_t t = 0; t < half; ++t) {
                 sumHalf += static_cast<double>(res[t]) * res[t];
             }
 
-            result.autoResidualValid = true;
-            result.autoResidualRms = std::sqrt(sumHalf / half);
-            result.autoResidualP50 = q(0.50);
-            result.autoResidualWithin05 = 100.0 * u05 / res.size();
-            result.autoResidualPoints = static_cast<int>(res.size());
+            out.valid = true;
+            out.rms = std::sqrt(sumHalf / half);
+            out.p50 = q(0.50);
+            out.within05 = 100.0 * u05 / res.size();
+            out.points = static_cast<int>(res.size());
 
-            qDebug() << "  trimmed RMS (best 50%)" << result.autoResidualRms;
+            qDebug() << "  trimmed RMS (best 50%)" << out.rms;
+        }
+        return out;
+    };
+
+    std::vector<FinalFit> fits;
+    fits.reserve(entrants.size());
+    for (size_t e = 0; e < entrants.size(); ++e) {
+        qDebug().noquote() << "Final" << static_cast<int>(e + 1) << "of" << static_cast<int>(entrants.size()) << "-"
+                           << QString::fromStdString(entrants[e].name) << "- median" << entrants[e].median
+                           << "mm at the start";
+        fits.push_back(finish(entrants[e].start));
+    }
+    // A later entrant replaces the current choice (the Stage 4 fit first)
+    // only when its final median is clearly lower (wideSearch.minFinalGain):
+    // smaller differences are the residual's own rounding noise.
+    size_t win = 0;
+    for (size_t e = 1; e < fits.size(); ++e) {
+        if (!fits[e].valid) {
+            continue;
+        }
+        if (!fits[win].valid || fits[e].p50 <= fits[win].p50 * (1.0 - ws.minFinalGain)) {
+            win = e;
         }
     }
+    const FinalFit& chosen = fits[win];
+    saveDiagnosticPointCloud(diagnosticPath("mutual_source.ply"), *chosen.mutualSource);
+    saveDiagnosticPointCloud(diagnosticPath("mutual_target.ply"), *chosen.mutualTarget);
+    {
+        std::ostringstream s;
+        s << std::fixed << std::setprecision(3) << "Fit search: " << nStarts << " Stage 4 starts";
+        if (nWide > 0) {
+            s << " + " << nWide << " wide starts";
+        } else {
+            s << (ws.enabled ? " (no wide search: no occlusal axes)" : " (wide search off)");
+        }
+        s << "; final median";
+        for (size_t e = 0; e < fits.size(); ++e) {
+            s << (e == 0 ? " " : ", ") << entrants[e].name;
+            if (e > 0) {
+                s << " " << std::setprecision(1) << apart(fits[e].pose, fits[0].pose) << " mm away"
+                  << std::setprecision(3);
+            }
+            if (fits[e].valid) {
+                s << " " << fits[e].p50 << " mm";
+            } else {
+                s << " not measured";
+            }
+        }
+        s << "; chose " << (win == 0 ? std::string("the Stage 4 fit") : entrants[win].name) << ".";
+        result.searchSummary = s.str();
+        qDebug().noquote() << QString::fromStdString(result.searchSummary);
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            result.transformMatrix->SetElement(i, j, chosen.pose(i, j));
+        }
+    }
+    result.success = true;
+    result.message = "Registration completed.";
+    if (!crownReport.plausible) {
+        // The pose is still returned - it may well be fine - but the operator
+        // should know the source cloud was not a clean set of crowns.
+        result.message += " Warning: STL crown extraction looks wrong [" +
+                          crownReport.method + ": " + crownReport.summary +
+                          "]. Check the scan and the diagnostic crop.";
+    } else if (crownReport.fellBack) {
+        result.message += " Note: the classical STL crown crop could not process "
+                          "this scan, so the legacy crop was used [" +
+                          crownReport.summary + "].";
+    }
+    result.stlCropMethod = crownReport.method;
+    result.stlCropSummary = crownReport.summary;
+
+    result.autoResidualValid = chosen.valid;
+    result.autoResidualRms = chosen.rms;
+    result.autoResidualP50 = chosen.p50;
+    result.autoResidualWithin05 = chosen.within05;
+    result.autoResidualPoints = chosen.points;
 
     return result;
 }

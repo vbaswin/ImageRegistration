@@ -712,6 +712,10 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
         const RegistrationResult r =
             model.computeTransform(input.sourceStl, target, target, true, eff, &prep.source);
         stage("teaser-icp");
+        if (!r.searchSummary.empty()) {
+            res.aiSummary += r.searchSummary + "\n";
+        }
+        res.searchSummary = r.searchSummary;
         res.stlCropMethod = r.stlCropMethod;
         res.stlCropSummary = r.stlCropSummary;
         res.stlSummary = "STL crop [" + r.stlCropMethod + "]: " + r.stlCropSummary;

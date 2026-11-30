@@ -195,12 +195,14 @@ public:
         pcl::PointCloud<pcl::FPFHSignature33>::Ptr targetFeatures,
         float maxCorrespondenceDistance);
 
+    // fast: the same ICP with the KD-trees built once and parallel searches
+    // (RegistrationSettings::fastFinalIcp); false: PCL's loop.
     vtkSmartPointer<vtkMatrix4x4> performICPWithNormals(
         pcl::PointCloud<pcl::PointNormal>::Ptr coarseSourceNormals,
         pcl::PointCloud<pcl::PointNormal>::Ptr coarseTargetNormals,
         pcl::PointCloud<pcl::PointNormal>::Ptr fineSourceNormals,
         pcl::PointCloud<pcl::PointNormal>::Ptr fineTargetNormals,
-        vtkSmartPointer<vtkMatrix4x4> ransacTransform);
+        vtkSmartPointer<vtkMatrix4x4> ransacTransform, bool fast = false);
 
    signals:
 };

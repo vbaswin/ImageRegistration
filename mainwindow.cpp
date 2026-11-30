@@ -981,14 +981,9 @@ void MainWindow::onRegistrationFinished(const ImageRegistration::RegistrationRes
     updateRmsDisplay(m_regVM->calculateRMS());
     updateControlsEnabled();
 
-    if (!result.confident) {
-        QStringList reasons;
-        for (const std::string& r : result.reasons) {
-            reasons << QString::fromStdString("- " + r);
-        }
-        QMessageBox::warning(
-            this, "Registration not confident",
-            "The registration was applied, but the software is not confident it is correct:\n\n" +
-                reasons.join("\n") + "\n\nCheck the fit before using it.");
+    // A low-confidence result is shown in red in the Surface Deviation box
+    // (no popup, user decision 2026-11-30); its reasons go to the log.
+    for (const std::string& r : result.reasons) {
+        qDebug().noquote() << "Registration not confident:" << QString::fromStdString(r);
     }
 }

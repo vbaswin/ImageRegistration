@@ -71,6 +71,15 @@ struct CrownTopParams {
     double locateGrowMarginMm = 20.0;
     double locateSeedMm3 = 1000.0;
     double locateBrightShare = 0.25;
+    // Locating tiles centred on the teeth (2026-11-30, plan "AI speed 2";
+    // kept only if the bench accuracy is not worse): one tile on the densest
+    // bright region (enamel), then tiles laid over the teeth found until none
+    // lie within locateCentredMarginMm of the tiles' faces; 1-3 tiles instead
+    // of 6-18. Fewer than locateSeedMm3 of teeth in the first tile: the grid
+    // pass above. Only at locateScale; the fallback scale uses the grid.
+    // Bench switch "locate_mode": "grid" | "teeth".
+    bool locateCentred = true;
+    double locateCentredMarginMm = 10.0;
 
     // Full-resolution crown tiles: one row centred on the teeth's median
     // height, covering the box of all teeth plus this margin.

@@ -148,6 +148,12 @@ int runBench(const QStringList &args)
         if (grow.isBool()) {
             s.crowns.locateGrow = grow.toBool();
         }
+        // Locating tiles: "teeth" (centred on the teeth, default) or "grid"
+        // (the whole-scan grid grown from the teeth, before 2026-11-30).
+        const QJsonValue mode = c.contains("locate_mode") ? c.value("locate_mode") : root.value("locate_mode");
+        if (mode.isString()) {
+            s.crowns.locateCentred = mode.toString() != "grid";
+        }
         // Multi-start ICP: "start_grid" "old" (default, 27 starts) or "dense"
         // (2026-11-27 experiment); "screen_iterations" 0 refines every dense start fully.
         const QJsonValue grid = c.contains("start_grid") ? c.value("start_grid") : root.value("start_grid");
@@ -162,6 +168,7 @@ int runBench(const QStringList &args)
         r["crown_depth_mm"] = s.crowns.crownDepthMm;
         r["teaser_voxel_mm"] = s.teaserVoxelMm;
         r["locate_grow"] = s.crowns.locateGrow;
+        r["locate_mode"] = s.crowns.locateCentred ? "teeth" : "grid";
         r["start_grid"] = s.multiStart.dense ? "dense" : "old";
         r["screen_iterations"] = s.multiStart.screenIterations;
         const ImageRegistration::RegistrationResult res = engine.registerStlToImage(input, s);

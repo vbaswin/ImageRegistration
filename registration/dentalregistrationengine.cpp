@@ -274,7 +274,8 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
             vtkDataArray* sc = input.targetImage->GetPointData()->GetScalars();
             k << static_cast<const void*>(input.targetImage->GetScalarPointer()) << '|'
               << (sc ? sc->GetMTime() : 0) << '|' << vol.dims()[0] << 'x' << vol.dims()[1] << 'x' << vol.dims()[2]
-              << '|' << res.modelHash << '|' << (cp.locateGrow ? "grow" : "all") << '|' << std::setprecision(10);
+              << '|' << res.modelHash << '|' << (cp.locateGrow ? "grow" : "all") << '|'
+              << (cp.locateCentred ? "centred" : "grid") << '|' << std::setprecision(10);
             for (double e : i2l16) {
                 k << e << ',';
             }
@@ -328,11 +329,42 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
         lopt.growMarginMm = cp.locateGrowMarginMm;
         lopt.seedMm3 = cp.locateSeedMm3;
         lopt.brightShare = cp.locateBrightShare;
+        lopt.centredMarginMm = cp.locateCentredMarginMm;
+        lopt.centredAcceptMm3 = cp.minCrownTopMm3;
         auto locate = [&](double scale, LocalisationResult& lr) {
-            return m->seg.localise(vol, grid, scale, lopt, lr,
+            // Centred tiles at the main scale only; the fallback scale is the
+            // safety net and keeps the grid.
+            LocateOptions o = lopt;
+            o.centred = cp.locateCentred && scale >= cp.locateScale;
+            return m->seg.localise(vol, grid, scale, o, lr,
                                    [&](double f, const std::string& s) { return report(0.05 + 0.25 * f, s); },
                                    input.cancel, &err);
         };
+
+        // Crown tiles already run in this registration (same grid and value
+        // offset): a grown crown row runs only its new tiles.
+        TileCache crownCache;
+        // Timing lines of the AI's own steps (bench JSON "timings_s").
+        auto aiDetail = [&](const std::string& name, double crownTopsS) {
+            const AiTiming& t = m->seg.timing();
+            if (t.loopS > 0.0) {
+                const std::string p = "ai-detail " + name + " ";
+                res.timings.emplace_back(p + "resample", t.resampleS);
+                if (t.brightS > 0.0) {
+                    res.timings.emplace_back(p + "bright", t.brightS);
+                }
+                res.timings.emplace_back(p + "loop", t.loopS);
+                res.timings.emplace_back(p + "ai-wait", t.waitS);
+                if (t.finishS > 0.0) {
+                    res.timings.emplace_back(p + "finish", t.finishS);
+                }
+            }
+            if (crownTopsS > 0.0) {
+                res.timings.emplace_back("ai-detail " + name + " crown-tops", crownTopsS);
+            }
+            m->seg.resetTiming();
+        };
+        m->seg.resetTiming();
 
         // ---- 3. Locate the teeth: a coarse AI pass over the whole scan ----
         // At locateScale (2x) it finds every tooth but may mix up upper and
@@ -342,6 +374,7 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
             vol.setValueOffset(0.0);
             m->offset = 0.0;
             m->box = BoxLogits();
+            crownCache.clear();
             if (!locate(scale, m->loc)) {
                 return false;
             }
@@ -406,6 +439,7 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
             return fail(err);
         }
         stage("ai-locate");
+        aiDetail("locate", 0.0);
 
         // Which labels are the chosen jaw.
         CrownLabels L;
@@ -501,6 +535,13 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
             }
             return true;
         };
+        double crownTopsS = 0.0;
+        auto crownsOf = [&]() {
+            const double b0 = now();
+            AiCrowns c = buildAiCrowns(vol, grid, m->box, mi, L, cp);
+            crownTopsS += now() - b0;
+            return c;
+        };
         auto runCrowns = [&](AiCrowns& crowns, std::string* error) -> bool {
             for (int round = 0; round < 3; ++round) {
                 if (m->box.logits.empty()) {
@@ -512,16 +553,20 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                             }
                         }
                     }
+                    const int reused0 = m->seg.timing().tilesCached;
                     if (!m->seg.computeTiles(vol, grid, tiles, m->box,
                                              [&](double f, const std::string& s) { return report(0.30 + 0.38 * f, s); },
-                                             input.cancel, error)) {
+                                             input.cancel, error, &crownCache)) {
                         return false;
                     }
+                    const int reused = m->seg.timing().tilesCached - reused0;
                     res.aiSummary += "Crown tiles: " + std::to_string(tiles.size()) + " (" +
                                      std::to_string(starts[0].size()) + " x " + std::to_string(starts[1].size()) +
-                                     " x " + std::to_string(starts[2].size()) + ").\n";
+                                     " x " + std::to_string(starts[2].size()) + ")" +
+                                     (reused > 0 ? ", " + std::to_string(reused) + " of them reused" : std::string()) +
+                                     ".\n";
                 }
-                crowns = buildAiCrowns(vol, grid, m->box, mi, L, cp);
+                crowns = crownsOf();
                 if (!crowns.ok) {
                     return true;
                 }
@@ -559,8 +604,12 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                 s << std::fixed << std::setprecision(1) << "Coarse AI pass at " << m->loc.scale
                   << "x (cm3): upper skull " << st.mm3[mi.labelUpperSkull] / 1000.0 << ", mandible "
                   << st.mm3[mi.labelMandible] / 1000.0 << ", teeth " << (st.mm3[upT] + st.mm3[loT]) / 1000.0
-                  << "; " << m->loc.tilesRun << " of " << m->loc.tilesTotal << " tiles run"
-                  << (cp.locateGrow ? " (grown from the teeth)" : " (all)") << "\n";
+                  << "; " << m->loc.tilesRun
+                  << (m->loc.centred ? " tiles centred on the teeth (the grid has " +
+                                           std::to_string(m->loc.tilesTotal) + ")"
+                                     : " of " + std::to_string(m->loc.tilesTotal) + " tiles run" +
+                                           (cp.locateGrow ? " (grown from the teeth)" : " (all)"))
+                  << (m->loc.note.empty() ? std::string() : "; centred tiles not used: " + m->loc.note) << "\n";
                 res.aiSummary += s.str();
             }
             // One jaw or two is decided on the full-resolution crown tiles
@@ -583,7 +632,7 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
                 std::swap(L.ownTeeth, L.otherTeeth);
                 std::swap(L.ownBone, otherBone);
                 reasons.push_back("The AI's upper and lower labels were upside down in this scan; check its orientation.");
-                crowns = buildAiCrowns(vol, grid, m->box, mi, L, cp);
+                crowns = crownsOf();
             }
             const bool tooFew = !crowns.ok && !crowns.wrongJaw &&
                                 (crowns.teethMm3 < cp.minCrownTopMm3 || crowns.crownTopMm3 < cp.minCrownTopMm3);
@@ -615,6 +664,8 @@ RegistrationResult DentalRegistrationEngine::registerStlToImage(const Registrati
         }
         res.aiSummary += m->seg.log();
         stage("ai-crowns");
+        aiDetail("crowns", crownTopsS);
+        crownCache.clear();  // the blended crown box (m->box) is kept; the raw tiles are not needed
         if (cancelled()) {
             return fail("Cancelled.");
         }

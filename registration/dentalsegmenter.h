@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,6 +25,11 @@ struct ModelInfo {
     std::string name;
     std::string onnxFile;
     std::string onnxSha256;
+    // Optional 2-D form of the same network (same weights, input and output;
+    // export_onnx.py TwoDForm). Each device self-tests both forms and keeps
+    // the faster one that passes.
+    std::string onnx2dFile;
+    std::string onnx2dSha256;
     int transposeForward[3] = {0, 1, 2};  // nnU-Net, relative to SimpleITK (z, y, x)
     int patch[3] = {0, 0, 0};             // tensor order
     double spacing[3] = {1.0, 1.0, 1.0};  // tensor order, mm
@@ -82,6 +88,27 @@ struct LocalisationResult {
     std::vector<uint32_t> counts[5];
     int tilesRun = 0;    // tiles the AI ran (all-air ones are skipped)
     int tilesTotal = 0;  // tiles of the whole-scan grid
+    bool centred = false;  // tiles centred on the teeth (LocateOptions::centred), not the grid
+    std::string note;      // why the centred tiles were not used, if they were tried
+};
+
+// Raw logits of tiles already run, by canonical tile start, on one grid and
+// one value offset (the caller clears it when either changes). A grown tile
+// set then runs only its new tiles and blends all of them in the same order,
+// so the result equals running the whole set at once.
+struct TileCache {
+    std::map<std::array<int, 3>, std::shared_ptr<std::vector<float>>> logits;
+    void clear() { logits.clear(); }
+};
+
+// Time spent in the AI calls since resetTiming(), for the timing lines.
+struct AiTiming {
+    double resampleS = 0.0;  // the scan resampled onto the AI grid
+    double brightS = 0.0;    // locating: bright-voxel level and per-tile counts
+    double loopS = 0.0;      // the tile loop: AI runs, input filling, blending
+    double waitS = 0.0;      // part of the loop spent waiting for the AI to finish a tile
+    double finishS = 0.0;    // averaging after the last tile
+    int tilesRun = 0, tilesCached = 0;
 };
 
 // Which tiles the locating pass runs (CrownTopParams::locate*).
@@ -90,6 +117,17 @@ struct LocateOptions {
     double growMarginMm = 20.0;
     double seedMm3 = 1000.0;
     double brightShare = 0.25;
+    // Tiles centred on the teeth instead of the whole-scan grid: one tile on
+    // the densest bright region, then tiles laid over the teeth found until
+    // none lie within centredMarginMm of the tiles' faces. Fewer than seedMm3
+    // of teeth in the first tile: the grid pass (grow) runs instead.
+    bool centred = true;
+    double centredMarginMm = 10.0;
+    // A centred tile with at least this much teeth starts the layout (one-jaw
+    // crops hold little); with less, the next tile moves towards the teeth
+    // (the teeth found, else the bottom of the upper skull or the top of the
+    // mandible), at most 3 times, before the grid pass takes over.
+    double centredAcceptMm3 = 300.0;
 };
 
 class DentalSegmenter {
@@ -129,18 +167,26 @@ class DentalSegmenter {
 
     // Averaged logits of exactly these tiles (canonical start positions,
     // e.g. one row on the crowns) on the box they span, clipped to the grid.
-    // Voxels no tile reached are background.
+    // Voxels no tile reached are background. With `cache`, tiles it holds
+    // are not run again and the tiles run now are added to it.
     bool computeTiles(const CbctVolume& vol, const CanonicalGrid& grid, const std::vector<std::array<int, 3>>& tiles,
                       BoxLogits& out, const Progress& progress, const std::atomic<bool>* cancel,
-                      std::string* error);
+                      std::string* error, TileCache* cache = nullptr);
     bool localise(const CbctVolume& vol, const CanonicalGrid& mainGrid, double scale, const LocateOptions& opt,
                   LocalisationResult& out, const Progress& progress, const std::atomic<bool>* cancel,
                   std::string* error);
 
+    const AiTiming& timing() const;
+    void resetTiming();
+
    private:
     bool runTodo(const CbctVolume& vol, const CanonicalGrid& g, const std::vector<std::array<int, 3>>& todo,
                  BoxLogits& res, bool reuse, const int dl[3], const int dh[3], const Progress& progress,
-                 const std::atomic<bool>* cancel, std::string* error);
+                 const std::atomic<bool>* cancel, std::string* error, TileCache* cache);
+    // 1: done; 0: run the grid pass instead (out.note says why); -1: error.
+    int localiseCentred(const CbctVolume& vol, const CanonicalGrid& g, const LocateOptions& opt,
+                        const std::vector<int> cellOf[3], LocalisationResult& out, const Progress& progress,
+                        const std::atomic<bool>* cancel, std::string* error);
     struct Impl;
     std::unique_ptr<Impl> m;
 };

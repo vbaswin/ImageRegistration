@@ -12,6 +12,7 @@
 #endif
 
 #include "dentalsegmenter.h"
+#include "volumeops.h"
 
 // The C++ API is bound to the onnxruntime.dll we load by full path, never to
 // whatever DLL of that name the loader would find first (Windows 11 ships an
@@ -266,6 +267,8 @@ bool loadModelInfo(const std::string& dir, ModelInfo& mi, std::string* error) {
     mi.name = root.stringOr("name", "DentalSegmentator");
     mi.onnxFile = root.stringOr("onnx", "dentalsegmentator_fp32.onnx");
     mi.onnxSha256 = root.stringOr("onnx_sha256", "");
+    mi.onnx2dFile = root.stringOr("onnx_2d", "");
+    mi.onnx2dSha256 = root.stringOr("onnx_2d_sha256", "");
     if (!readInts(root.get("transpose_forward"), mi.transposeForward, 3) ||
         !readInts(root.get("patch_size"), mi.patch, 3) || !readDoubles(root.get("spacing"), mi.spacing, 3)) {
         *error = "model.json: transpose_forward, patch_size and spacing must each hold 3 numbers";
@@ -561,8 +564,11 @@ struct DentalSegmenter::Impl {
     std::string readyKey;
     bool ready = false;
     ModelInfo mi;
-    std::string modelPath;
+    std::string modelPath;  // the 3-D form (model.json "onnx"); its hash names the model
     std::string sha;
+    // The form each device runs: the model file and "2-D" or "3-D".
+    std::string cpuPath, gpuPath;
+    std::string cpuForm = "3-D", gpuForm = "3-D";
     std::string ortVersion = "unknown", dmlVersion = "not loaded";
 #ifdef _WIN32
     HMODULE ortDll = nullptr, dmlDll = nullptr;
@@ -583,6 +589,7 @@ struct DentalSegmenter::Impl {
     std::vector<std::string> logLines;
     int tiles = 0;
     std::map<std::string, std::string> cache;
+    AiTiming timing;
 
     void note(const std::string& s) { logLines.push_back(s); }
 
@@ -656,21 +663,21 @@ struct DentalSegmenter::Impl {
 #endif
     }
 
-    std::unique_ptr<Ort::Session> createCpu() {
+    std::unique_ptr<Ort::Session> createCpu(const std::string& path) {
         Ort::SessionOptions so;
         so.SetIntraOpNumThreads(threads);
         so.SetInterOpNumThreads(1);
         so.SetExecutionMode(ORT_SEQUENTIAL);
         so.SetGraphOptimizationLevel(ORT_ENABLE_ALL);
 #ifdef _WIN32
-        return std::make_unique<Ort::Session>(*env, widen(modelPath).c_str(), so);
+        return std::make_unique<Ort::Session>(*env, widen(path).c_str(), so);
 #else
-        return std::make_unique<Ort::Session>(*env, modelPath.c_str(), so);
+        return std::make_unique<Ort::Session>(*env, path.c_str(), so);
 #endif
     }
 
     // level 0: defaults; 1: graph fusion off; 2: fusion and metacommands off.
-    std::unique_ptr<Ort::Session> createGpu(int adapterIndex, int level) {
+    std::unique_ptr<Ort::Session> createGpu(const std::string& path, int adapterIndex, int level) {
 #ifdef _WIN32
         Ort::SessionOptions so;
         so.DisableMemPattern();
@@ -698,8 +705,9 @@ struct DentalSegmenter::Impl {
             }
             Ort::ThrowOnError(fn(so, adapterIndex));
         }
-        return std::make_unique<Ort::Session>(*env, widen(modelPath).c_str(), so);
+        return std::make_unique<Ort::Session>(*env, widen(path).c_str(), so);
 #else
+        (void)path;
         (void)adapterIndex;
         (void)level;
         return nullptr;
@@ -913,11 +921,16 @@ struct DentalSegmenter::Impl {
         if (useGpu && gpu) {
             try {
                 runMirrored(*gpu, in, out, cancel);
-                bool finite = true;
+                // Non-finite floats have every exponent bit set. Branch-free,
+                // so the 14 M values are checked in a few ms (vectorised).
                 const size_t n = patchVoxels * static_cast<size_t>(mi.numClasses);
-                for (size_t i = 0; i < n && finite; ++i) {
-                    finite = std::isfinite(out[i]);
+                uint32_t bad = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    uint32_t b;
+                    std::memcpy(&b, out + i, sizeof b);
+                    bad |= static_cast<uint32_t>((b & 0x7f800000u) == 0x7f800000u);
                 }
+                const bool finite = bad == 0;
                 if (finite) {
                     ++tiles;
                     return true;
@@ -935,7 +948,7 @@ struct DentalSegmenter::Impl {
         }
         try {
             if (!cpu) {
-                cpu = createCpu();
+                cpu = createCpu(cpuPath.empty() ? modelPath : cpuPath);
             }
             runMirrored(*cpu, in, out, cancel);
         } catch (const Ort::Exception& e) {
@@ -957,6 +970,8 @@ DentalSegmenter::~DentalSegmenter() {
 const ModelInfo& DentalSegmenter::model() const { return m->mi; }
 std::string DentalSegmenter::modelHash16() const { return m->sha.substr(0, 16); }
 int DentalSegmenter::tilesRun() const { return m->tiles; }
+const AiTiming& DentalSegmenter::timing() const { return m->timing; }
+void DentalSegmenter::resetTiming() { m->timing = AiTiming(); }
 std::string DentalSegmenter::log() const {
     std::string s;
     for (const std::string& l : m->logLines) {
@@ -968,10 +983,10 @@ std::string DentalSegmenter::deviceDescription() const {
     std::ostringstream s;
     s << std::fixed << std::setprecision(0);
     if (m->useGpu) {
-        s << "GPU " << m->gpuName << " (DirectML, level " << m->gpuLevel << ", " << m->gpuMs << " ms/tile; CPU "
-          << m->cpuMs << " ms/tile)";
+        s << "GPU " << m->gpuName << " (DirectML, level " << m->gpuLevel << ", " << m->gpuForm << " form, "
+          << m->gpuMs << " ms/tile; CPU " << m->cpuForm << " form " << m->cpuMs << " ms/tile)";
     } else {
-        s << "CPU, " << m->threads << " threads (" << m->cpuMs << " ms/tile)";
+        s << "CPU, " << m->threads << " threads (" << m->cpuForm << " form, " << m->cpuMs << " ms/tile)";
     }
     return s.str();
 }
@@ -1039,37 +1054,86 @@ bool DentalSegmenter::ensureReady(const Config& config, std::string* error) {
                                            static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
 #endif
         m->loadCache();
-        const std::string sha16 = m->sha.substr(0, 16);
         std::string detail;
 
-        // CPU: always verified once per CPU model, thread count and runtime.
+        // The model's forms, each self-tested once per device: the 2-D form
+        // (same weights; about twice as fast on DirectML) when model.json names
+        // it and its SHA-256 matches, and the 3-D form. A device keeps the
+        // faster form that passes; both give the same labels.
+        struct Form {
+            std::string path, sha16, name;
+        };
+        std::vector<Form> forms;
+        if (!m->mi.onnx2dFile.empty()) {
+            const std::string p = (u8(config.modelDir) / u8(m->mi.onnx2dFile)).u8string();
+            std::string s2;
 #ifdef _WIN32
-        const std::string cpuKey = "cpu|" + cpuBrand() + "|" + std::to_string(m->threads) + "|" + m->ortVersion + "|" + sha16;
-#else
-        const std::string cpuKey = "cpu|" + std::to_string(m->threads) + "|" + m->ortVersion + "|" + sha16;
+            s2 = sha256File(p);
 #endif
-        auto cached = m->cache.find(cpuKey);
-        if (cached != m->cache.end() && cached->second.rfind("pass\t", 0) == 0) {
-            m->cpuMs = std::atof(cached->second.c_str() + 5);
-            m->note("CPU self-test: passed before (" + cached->second.substr(5) + " ms/tile).");
-        } else {
-            m->cpu = m->createCpu();
-            if (!m->checkIo(*m->cpu, error)) {
-                return false;
+            if (s2.empty()) {
+                m->note("The 2-D model form " + p + " could not be read; the 3-D form is used.");
+            } else if (!m->mi.onnx2dSha256.empty() && m->mi.onnx2dSha256 != s2) {
+                m->note("The 2-D model form does not match its SHA-256 in model.json; the 3-D form is used.");
+            } else {
+                forms.push_back({p, s2.substr(0, 16), "2-D"});
             }
-            double ms = 0.0;
-            if (!m->selfTest(*m->cpu, &ms, &detail)) {
-                *error = "The CPU does not reproduce the model's reference result (" + detail +
-                         "). The model files or onnxruntime.dll are wrong.";
-                m->cache[cpuKey] = "fail\t" + detail;
-                m->saveCache();
-                return false;
-            }
-            m->cpuMs = ms;
-            m->cache[cpuKey] = "pass\t" + std::to_string(ms);
-            m->note("CPU self-test passed: " + detail);
-            m->saveCache();
         }
+        forms.push_back({m->modelPath, m->sha.substr(0, 16), "3-D"});
+
+        // CPU: each form verified once per CPU model, thread count and runtime.
+        int cpuForm = -1;
+        std::string cpuFail;
+        for (size_t f = 0; f < forms.size(); ++f) {
+            const Form& fm = forms[f];
+#ifdef _WIN32
+            const std::string cpuKey =
+                "cpu|" + cpuBrand() + "|" + std::to_string(m->threads) + "|" + m->ortVersion + "|" + fm.sha16;
+#else
+            const std::string cpuKey = "cpu|" + std::to_string(m->threads) + "|" + m->ortVersion + "|" + fm.sha16;
+#endif
+            double ms = 0.0;
+            auto cached = m->cache.find(cpuKey);
+            if (cached != m->cache.end() && cached->second.rfind("pass\t", 0) == 0) {
+                ms = std::atof(cached->second.c_str() + 5);
+                m->note("CPU self-test (" + fm.name + " form): passed before (" + cached->second.substr(5) +
+                        " ms/tile).");
+            } else {
+                try {
+                    std::unique_ptr<Ort::Session> s = m->createCpu(fm.path);
+                    std::string why;
+                    if (!m->checkIo(*s, &why)) {
+                        cpuFail = why;
+                        m->note("CPU (" + fm.name + " form): " + why);
+                        continue;
+                    }
+                    if (!m->selfTest(*s, &ms, &detail)) {
+                        cpuFail = detail;
+                        m->cache[cpuKey] = "fail\t" + detail;
+                        m->saveCache();
+                        m->note("CPU self-test FAILED (" + fm.name + " form): " + detail);
+                        continue;
+                    }
+                } catch (const Ort::Exception& e) {
+                    cpuFail = e.what();
+                    m->note("CPU (" + fm.name + " form) unusable: " + cpuFail);
+                    continue;
+                }
+                m->cache[cpuKey] = "pass\t" + std::to_string(ms);
+                m->note("CPU self-test passed (" + fm.name + " form): " + detail);
+                m->saveCache();
+            }
+            if (cpuForm < 0 || ms < m->cpuMs) {
+                cpuForm = static_cast<int>(f);
+                m->cpuMs = ms;
+            }
+        }
+        if (cpuForm < 0) {
+            *error = "The CPU does not reproduce the model's reference result (" + cpuFail +
+                     "). The model files or onnxruntime.dll are wrong.";
+            return false;
+        }
+        m->cpuPath = forms[static_cast<size_t>(cpuForm)].path;
+        m->cpuForm = forms[static_cast<size_t>(cpuForm)].name;
 
         m->useGpu = false;
 #ifdef _WIN32
@@ -1078,43 +1142,71 @@ bool DentalSegmenter::ensureReady(const Config& config, std::string* error) {
             for (const Adapter& ad : adapters) {
                 std::ostringstream id;
                 id << std::hex << ad.vendor << ':' << ad.device;
-                bool passed = false;
-                for (int level = 0; level <= 2 && !passed; ++level) {
-                    const std::string gk = "gpu|" + id.str() + "|" + ad.driver + "|" + m->dmlVersion + "|" +
-                                           m->ortVersion + "|" + sha16 + "|L" + std::to_string(level);
-                    auto it = m->cache.find(gk);
-                    if (it != m->cache.end() && it->second.rfind("fail", 0) == 0) {
-                        continue;
-                    }
-                    try {
-                        std::unique_ptr<Ort::Session> s = m->createGpu(ad.index, level);
+                // Per form, the first level that passes (cached or tested now).
+                struct Candidate {
+                    size_t form;
+                    int level;
+                    double ms;
+                };
+                std::vector<Candidate> cands;
+                for (size_t f = 0; f < forms.size(); ++f) {
+                    for (int level = 0; level <= 2; ++level) {
+                        const std::string gk = "gpu|" + id.str() + "|" + ad.driver + "|" + m->dmlVersion + "|" +
+                                               m->ortVersion + "|" + forms[f].sha16 + "|L" + std::to_string(level);
+                        const std::string tag = " (" + forms[f].name + " form, level " + std::to_string(level) + ")";
+                        auto it = m->cache.find(gk);
+                        if (it != m->cache.end() && it->second.rfind("fail", 0) == 0) {
+                            continue;
+                        }
                         double ms = 0.0;
+                        bool passed = false;
                         if (it != m->cache.end() && it->second.rfind("pass\t", 0) == 0) {
                             ms = std::atof(it->second.c_str() + 5);
                             passed = true;
-                        } else if (m->checkIo(*s, error) && m->selfTest(*s, &ms, &detail)) {
-                            passed = true;
-                            m->cache[gk] = "pass\t" + std::to_string(ms);
-                            m->note("GPU " + ad.name + " self-test passed at level " + std::to_string(level) + ": " +
-                                    detail);
                         } else {
-                            m->cache[gk] = "fail\t" + detail;
-                            m->note("GPU " + ad.name + " self-test FAILED at level " + std::to_string(level) + ": " +
-                                    detail);
+                            // Tested on its own session, released before the next
+                            // one; the chosen form gets a fresh session below.
+                            try {
+                                std::unique_ptr<Ort::Session> s = m->createGpu(forms[f].path, ad.index, level);
+                                std::string why;
+                                if (m->checkIo(*s, &why) && m->selfTest(*s, &ms, &detail)) {
+                                    passed = true;
+                                    m->cache[gk] = "pass\t" + std::to_string(ms);
+                                    m->note("GPU " + ad.name + " self-test passed" + tag + ": " + detail);
+                                } else {
+                                    m->cache[gk] = "fail\t" + (why.empty() ? detail : why);
+                                    m->note("GPU " + ad.name + " self-test FAILED" + tag + ": " +
+                                            (why.empty() ? detail : why));
+                                }
+                            } catch (const Ort::Exception& e) {
+                                m->cache[gk] = std::string("fail\t") + e.what();
+                                m->note("GPU " + ad.name + " unusable" + tag + ": " + e.what());
+                            }
+                            m->saveCache();
                         }
                         if (passed) {
-                            m->gpu = std::move(s);
-                            m->gpuName = ad.name + " (driver " + ad.driver + ")";
-                            m->gpuLevel = level;
-                            m->gpuMs = ms;
+                            cands.push_back({f, level, ms});
+                            break;
                         }
-                    } catch (const Ort::Exception& e) {
-                        m->cache[gk] = std::string("fail\t") + e.what();
-                        m->note("GPU " + ad.name + " unusable at level " + std::to_string(level) + ": " + e.what());
                     }
-                    m->saveCache();
                 }
-                if (passed) {
+                std::stable_sort(cands.begin(), cands.end(),
+                                 [](const Candidate& a, const Candidate& b) { return a.ms < b.ms; });
+                for (const Candidate& c : cands) {
+                    try {
+                        m->gpu = m->createGpu(forms[c.form].path, ad.index, c.level);
+                    } catch (const Ort::Exception& e) {
+                        m->note("GPU " + ad.name + " (" + forms[c.form].name + " form) could not start: " + e.what());
+                        continue;
+                    }
+                    m->gpuName = ad.name + " (driver " + ad.driver + ")";
+                    m->gpuLevel = c.level;
+                    m->gpuMs = c.ms;
+                    m->gpuPath = forms[c.form].path;
+                    m->gpuForm = forms[c.form].name;
+                    break;
+                }
+                if (m->gpu) {
                     break;
                 }
             }
@@ -1132,7 +1224,7 @@ bool DentalSegmenter::ensureReady(const Config& config, std::string* error) {
             return false;
         }
         if (!m->useGpu && !m->cpu) {
-            m->cpu = m->createCpu();
+            m->cpu = m->createCpu(m->cpuPath);
             if (!m->checkIo(*m->cpu, error)) {
                 return false;
             }
@@ -1296,7 +1388,7 @@ bool DentalSegmenter::computeBox(const CbctVolume& vol, const CanonicalGrid& g, 
         out = std::move(res);
         return true;
     }
-    if (!runTodo(vol, g, todo, res, reuse, dl, dh, progress, cancel, error)) {
+    if (!runTodo(vol, g, todo, res, reuse, dl, dh, progress, cancel, error, nullptr)) {
         return false;
     }
     out = std::move(res);
@@ -1305,7 +1397,8 @@ bool DentalSegmenter::computeBox(const CbctVolume& vol, const CanonicalGrid& g, 
 
 bool DentalSegmenter::computeTiles(const CbctVolume& vol, const CanonicalGrid& g,
                                    const std::vector<std::array<int, 3>>& tiles, BoxLogits& out,
-                                   const Progress& progress, const std::atomic<bool>* cancel, std::string* error) {
+                                   const Progress& progress, const std::atomic<bool>* cancel, std::string* error,
+                                   TileCache* cache) {
     const ModelInfo& mi = m->mi;
     if (tiles.empty()) {
         *error = "No AI tiles to run.";
@@ -1324,7 +1417,7 @@ bool DentalSegmenter::computeTiles(const CbctVolume& vol, const CanonicalGrid& g
     }
     res.logits.assign(res.voxels() * static_cast<size_t>(res.C), 0.0f);
     const int none[3] = {0, 0, 0};
-    if (!runTodo(vol, g, tiles, res, false, none, none, progress, cancel, error)) {
+    if (!runTodo(vol, g, tiles, res, false, none, none, progress, cancel, error, cache)) {
         return false;
     }
     out = std::move(res);
@@ -1336,7 +1429,7 @@ bool DentalSegmenter::computeTiles(const CbctVolume& vol, const CanonicalGrid& g
 bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
                               const std::vector<std::array<int, 3>>& todo, BoxLogits& res, bool reuse,
                               const int dl[3], const int dh[3], const Progress& progress,
-                              const std::atomic<bool>* cancel, std::string* error) {
+                              const std::atomic<bool>* cancel, std::string* error, TileCache* cache) {
     const ModelInfo& mi = m->mi;
     const int C = mi.numClasses;
     const int* L = res.lo;
@@ -1350,13 +1443,30 @@ bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
     auto inDone = [&](int x, int y, int z) {
         return reuse && x >= dl[0] && x < dh[0] && y >= dl[1] && y < dh[1] && z >= dl[2] && z < dh[2];
     };
+    const int n = static_cast<int>(todo.size());
+    // Logits of each tile once known: from the cache, or from its run below.
+    std::vector<std::shared_ptr<std::vector<float>>> got(static_cast<size_t>(n));
+    if (cache != nullptr) {
+        for (int t = 0; t < n; ++t) {
+            const auto it = cache->logits.find(todo[static_cast<size_t>(t)]);
+            if (it != cache->logits.end()) {
+                got[static_cast<size_t>(t)] = it->second;
+                ++m->timing.tilesCached;
+            }
+        }
+    }
+    // Resampled input for the tiles that still have to run.
     int hlo[3], hhi[3];
     for (int c = 0; c < 3; ++c) {
         hlo[c] = g.S[c];
         hhi[c] = 0;
-        for (const auto& t : todo) {
-            hlo[c] = std::min(hlo[c], std::max(0, t[static_cast<size_t>(c)]));
-            hhi[c] = std::max(hhi[c], std::min(g.S[c], t[static_cast<size_t>(c)] + P[c]));
+        for (int t = 0; t < n; ++t) {
+            if (got[static_cast<size_t>(t)]) {
+                continue;
+            }
+            const auto& s = todo[static_cast<size_t>(t)];
+            hlo[c] = std::min(hlo[c], std::max(0, s[static_cast<size_t>(c)]));
+            hhi[c] = std::max(hhi[c], std::min(g.S[c], s[static_cast<size_t>(c)] + P[c]));
         }
     }
     if (progress && !progress(0.0, "Preparing the AI input")) {
@@ -1364,17 +1474,21 @@ bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
         return false;
     }
     Region R;
-    if (!resampleRegion(vol, g, mi, hlo, hhi, R, cancel)) {
-        *error = "Cancelled.";
-        return false;
+    if (hlo[0] < hhi[0] && hlo[1] < hhi[1] && hlo[2] < hhi[2]) {
+        const double t0 = nowSeconds();
+        if (!resampleRegion(vol, g, mi, hlo, hhi, R, cancel)) {
+            *error = "Cancelled.";
+            return false;
+        }
+        m->timing.resampleS += nowSeconds() - t0;
     }
 
     std::vector<float> wsum(V, 0.0f);
     const size_t pv = m->patchVoxels;
-    std::vector<float> inBuf[2], outBuf[2];
+    const size_t outN = pv * static_cast<size_t>(C);
+    std::vector<float> inBuf[2];
     for (int b = 0; b < 2; ++b) {
         inBuf[b].resize(pv);
-        outBuf[b].resize(pv * static_cast<size_t>(C));
     }
     const int* Pt = mi.patch;
     // Blends one tile's logits (Gaussian weights) into the box voxels not
@@ -1424,13 +1538,17 @@ bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
             }
     };
 
-    // Tiles in `todo` order; all-air ones are skipped. While the AI runs one
-    // tile (its own thread, one Run at a time), the tile before it is blended
-    // and the next one's input is filled. Blending stays in `todo` order, so
-    // every sum is the same as running the tiles one at a time.
-    const int n = static_cast<int>(todo.size());
-    int reported = 0, ti = 0;
+    // Tiles in `todo` order; all-air ones are skipped, cached ones are not
+    // run. While the AI runs one tile (its own thread, one Run at a time), the
+    // tiles before it are blended, the next one's input is filled and its
+    // output buffer made. Blending stays in `todo` order, so every sum is the
+    // same as running the tiles one at a time.
+    const double loop0 = nowSeconds();
+    int reported = 0, ti = 0, blended = 0;
     bool stop = false;
+    std::vector<char> air(static_cast<size_t>(n), 0);
+    std::vector<std::shared_ptr<std::vector<float>>> pool;  // blended buffers, reused (no cache)
+    std::shared_ptr<std::vector<float>> spare;
     auto tick = [&]() {
         ++reported;
         if (progress && !progress(static_cast<double>(reported) / static_cast<double>(n),
@@ -1438,46 +1556,85 @@ bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
             stop = true;
         }
     };
+    auto blendReady = [&]() {
+        while (blended < n && !stop && (air[static_cast<size_t>(blended)] || got[static_cast<size_t>(blended)])) {
+            auto& o = got[static_cast<size_t>(blended)];
+            if (o) {
+                accumulate(todo[static_cast<size_t>(blended)].data(), o->data());
+                if (cache == nullptr) {
+                    pool.push_back(std::move(o));
+                }
+                o.reset();
+            }
+            ++blended;
+            tick();
+        }
+    };
+    auto makeSpare = [&]() {
+        if (spare) {
+            return;
+        }
+        if (!pool.empty()) {
+            spare = std::move(pool.back());
+            pool.pop_back();
+        } else {
+            spare = std::make_shared<std::vector<float>>(outN);
+        }
+    };
     auto nextInput = [&](int b) -> int {
         while (ti < n && !stop) {
             const int t = ti++;
+            if (got[static_cast<size_t>(t)]) {
+                continue;  // cached
+            }
             if (fillTileInput(mi, g, R, todo[static_cast<size_t>(t)].data(), inBuf[b].data())) {
                 return t;
             }
-            tick();
+            air[static_cast<size_t>(t)] = 1;
         }
         return -1;
     };
-    int buf = 0, prev = -1;
+    int buf = 0;
     int cur = nextInput(buf);
+    if (cur >= 0) {
+        makeSpare();
+    }
     while (cur >= 0 && !stop) {
         const int b = buf;
+        std::shared_ptr<std::vector<float>> outv = std::move(spare);
+        spare.reset();
         std::string runErr;
-        std::future<bool> run = std::async(std::launch::async, [this, b, cancel, &inBuf, &outBuf, &runErr]() {
-            return m->runTile(inBuf[b].data(), outBuf[b].data(), cancel, &runErr);
+        std::future<bool> run = std::async(std::launch::async, [this, b, cancel, &inBuf, outv, &runErr]() {
+            return m->runTile(inBuf[b].data(), outv->data(), cancel, &runErr);
         });
-        if (prev >= 0) {
-            accumulate(todo[static_cast<size_t>(prev)].data(), outBuf[1 - b].data());
-            tick();
-        }
+        blendReady();
         const int next = nextInput(1 - b);
-        if (!run.get()) {
+        if (next >= 0) {
+            makeSpare();
+        }
+        const double w0 = nowSeconds();
+        const bool ok = run.get();
+        m->timing.waitS += nowSeconds() - w0;
+        if (!ok) {
             *error = runErr;
             return false;
         }
-        prev = cur;
+        ++m->timing.tilesRun;
+        if (cache != nullptr) {
+            cache->logits[todo[static_cast<size_t>(cur)]] = outv;
+        }
+        got[static_cast<size_t>(cur)] = std::move(outv);
         cur = next;
         buf = 1 - b;
     }
-    if (prev >= 0 && !stop) {
-        accumulate(todo[static_cast<size_t>(prev)].data(), outBuf[1 - buf].data());
-        tick();
-    }
+    blendReady();
+    m->timing.loopS += nowSeconds() - loop0;
     if (stop) {
         *error = "Cancelled.";
         return false;
     }
     // Average; voxels no tile reached (all-air tiles) are background.
+    const double fin0 = nowSeconds();
 #pragma omp parallel for schedule(static)
     for (int z = 0; z < nz; ++z) {
         for (int y = 0; y < ny; ++y) {
@@ -1500,6 +1657,7 @@ bool DentalSegmenter::runTodo(const CbctVolume& vol, const CanonicalGrid& g,
             }
         }
     }
+    m->timing.finishS += nowSeconds() - fin0;
     return true;
 }
 
@@ -1515,17 +1673,11 @@ bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainG
         P[c] = mi.patchLps[c];
         starts[c] = tileStarts(g.S[c], P[c], P[c]);
     }
-    const int hlo[3] = {0, 0, 0};
-    const int hhi[3] = {g.S[0], g.S[1], g.S[2]};
     if (progress && !progress(0.0, "AI localisation: preparing")) {
         *error = "Cancelled.";
         return false;
     }
-    Region R;
-    if (!resampleRegion(vol, g, mi, hlo, hhi, R, cancel)) {
-        *error = "Cancelled.";
-        return false;
-    }
+    out = LocalisationResult();
     out.cell = 4;
     out.scale = scale;
     for (int c = 0; c < 3; ++c) {
@@ -1547,6 +1699,28 @@ bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainG
                 std::clamp(static_cast<int>(std::floor((om + 0.5) / out.cell)), 0, out.n[c] - 1);
         }
     }
+    out.tilesTotal = static_cast<int>(starts[0].size() * starts[1].size() * starts[2].size());
+
+    // Tiles centred on the teeth; the grid pass below when they are not enough.
+    if (opt.grow && opt.centred) {
+        const int r = localiseCentred(vol, g, opt, cellOf, out, progress, cancel, error);
+        if (r != 0) {
+            return r > 0;
+        }
+        for (int l = 1; l <= 4; ++l) {
+            out.counts[l].assign(cells, 0);
+        }
+    }
+
+    const int hlo[3] = {0, 0, 0};
+    const int hhi[3] = {g.S[0], g.S[1], g.S[2]};
+    Region R;
+    const double rs0 = nowSeconds();
+    if (!resampleRegion(vol, g, mi, hlo, hhi, R, cancel)) {
+        *error = "Cancelled.";
+        return false;
+    }
+    m->timing.resampleS += nowSeconds() - rs0;
 
     // The tiles of the whole-scan grid, x fastest (the full pass's order).
     struct Tile {
@@ -1575,6 +1749,7 @@ bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainG
 
     // Bright level: the top 0.5 % of the scan's non-air voxels. Enamel is the
     // densest tissue, so the tiles holding teeth are among the brightest.
+    const double br0 = nowSeconds();
     if (opt.grow) {
         constexpr int NB = 1024, CH = 64;
         const float vTop = static_cast<float>((mi.clipHigh - mi.mean) / mi.stdDev);
@@ -1631,6 +1806,7 @@ bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainG
             t.bright = cnt;
         }
     }
+    m->timing.brightS += nowSeconds() - br0;
 
     // Which tile runs next, from the tiles absorbed so far.
     const int upT = mi.labelUpperTeeth, loT = mi.labelLowerTeeth;
@@ -1803,6 +1979,7 @@ bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainG
         }
         return -1;
     };
+    const double loop0 = nowSeconds();
     int buf = 0, prev = -1;
     int cur = nextInput(buf);
     while (!stop) {
@@ -1828,19 +2005,392 @@ bool DentalSegmenter::localise(const CbctVolume& vol, const CanonicalGrid& mainG
             tick();
         }
         const int next = nextInput(1 - b);
-        if (!run.get()) {
+        const double w0 = nowSeconds();
+        const bool ok = run.get();
+        m->timing.waitS += nowSeconds() - w0;
+        if (!ok) {
             *error = runErr;
             return false;
         }
+        ++m->timing.tilesRun;
         prev = cur;
         cur = next;
         buf = 1 - b;
     }
+    m->timing.loopS += nowSeconds() - loop0;
     if (stop) {
         *error = "Cancelled.";
         return false;
     }
     return true;
+}
+
+int DentalSegmenter::localiseCentred(const CbctVolume& vol, const CanonicalGrid& g, const LocateOptions& opt,
+                                     const std::vector<int> cellOf[3], LocalisationResult& out,
+                                     const Progress& progress, const std::atomic<bool>* cancel,
+                                     std::string* error) {
+    const ModelInfo& mi = m->mi;
+    const int C = mi.numClasses;
+    int P[3];
+    for (int c = 0; c < 3; ++c) {
+        P[c] = mi.patchLps[c];
+    }
+    auto clampStart = [&](int c, double v) {
+        const int S = g.S[c];
+        return S <= P[c] ? -((P[c] - S) / 2) : std::clamp(static_cast<int>(std::lround(v)), 0, S - P[c]);
+    };
+
+    // 1. Bright voxels - the top 0.5 % of the non-air values, as in the grid
+    //    pass - of the stored scan, every second voxel per axis, counted on
+    //    cells of CELL canonical voxels. Nothing is resampled here.
+    const double br0 = nowSeconds();
+    constexpr int CELL = 4, NB = 1024, STEP = 2;
+    const int* dims = vol.dims();
+    int nc[3], canonOfIndex[3];
+    for (int c = 0; c < 3; ++c) {
+        nc[c] = (g.S[c] + CELL - 1) / CELL;
+        canonOfIndex[g.axisOf[c]] = c;
+    }
+    std::vector<int> cellOfIdx[3];
+    for (int a = 0; a < 3; ++a) {
+        const int c = canonOfIndex[a];
+        cellOfIdx[a].resize(static_cast<size_t>(dims[a]));
+        for (int i = 0; i < dims[a]; ++i) {
+            const double o = (i - g.canonToIndex.b[a]) / g.canonToIndex.A(a, c);
+            cellOfIdx[a][static_cast<size_t>(i)] =
+                std::clamp(static_cast<int>(std::floor((o + 0.5) / CELL)), 0, nc[c] - 1);
+        }
+    }
+    const double lo = mi.clipLow, hi = mi.clipHigh;
+    const double binScale = NB / std::max(1e-6, hi - lo);
+    std::vector<long long> hist(NB, 0);
+#pragma omp parallel
+    {
+        std::vector<long long> h(NB, 0);
+        std::vector<float> row(static_cast<size_t>(dims[0]));
+#pragma omp for schedule(dynamic, 2)
+        for (int k = 0; k < dims[2]; k += STEP) {
+            for (int j = 0; j < dims[1]; j += STEP) {
+                vol.readRow(j, k, 0, dims[0] - 1, row.data());
+                for (int i = 0; i < dims[0]; i += STEP) {
+                    const double x = row[static_cast<size_t>(i)];
+                    if (x > lo) {
+                        ++h[static_cast<size_t>(std::clamp(static_cast<int>((std::min(x, hi) - lo) * binScale), 0, NB - 1))];
+                    }
+                }
+            }
+        }
+#pragma omp critical
+        {
+            for (int b = 0; b < NB; ++b) {
+                hist[static_cast<size_t>(b)] += h[static_cast<size_t>(b)];
+            }
+        }
+    }
+    long long nonAir = 0;
+    for (const long long v : hist) {
+        nonAir += v;
+    }
+    if (nonAir == 0) {
+        out.note = "no tissue values in the scan";
+        return 0;
+    }
+    const long long want = std::max<long long>(1, nonAir / 200);
+    long long acc = 0;
+    int kb = NB - 1;
+    for (; kb > 0; --kb) {
+        acc += hist[static_cast<size_t>(kb)];
+        if (acc >= want) {
+            break;
+        }
+    }
+    const float brightLevel = static_cast<float>(lo + kb / binScale);
+    const size_t ncells = static_cast<size_t>(nc[0]) * nc[1] * nc[2];
+    std::vector<uint32_t> bc(ncells, 0);
+#pragma omp parallel
+    {
+        std::vector<float> row(static_cast<size_t>(dims[0]));
+#pragma omp for schedule(dynamic, 2)
+        for (int k = 0; k < dims[2]; k += STEP) {
+            for (int j = 0; j < dims[1]; j += STEP) {
+                vol.readRow(j, k, 0, dims[0] - 1, row.data());
+                int cc[3];
+                cc[canonOfIndex[1]] = cellOfIdx[1][static_cast<size_t>(j)];
+                cc[canonOfIndex[2]] = cellOfIdx[2][static_cast<size_t>(k)];
+                for (int i = 0; i < dims[0]; i += STEP) {
+                    if (row[static_cast<size_t>(i)] >= brightLevel) {
+                        cc[canonOfIndex[0]] = cellOfIdx[0][static_cast<size_t>(i)];
+                        const size_t q = (static_cast<size_t>(cc[2]) * nc[1] + cc[1]) * nc[0] + cc[0];
+#pragma omp atomic
+                        ++bc[q];
+                    }
+                }
+            }
+        }
+    }
+    // The tile-sized window with the most bright voxels (summed-area table),
+    // then the tile centred on the bright voxels inside it.
+    int wc[3];
+    for (int c = 0; c < 3; ++c) {
+        wc[c] = std::clamp(P[c] / CELL, 1, nc[c]);
+    }
+    const size_t sx = static_cast<size_t>(nc[0]) + 1, sy = static_cast<size_t>(nc[1]) + 1;
+    std::vector<long long> sat(sx * sy * (static_cast<size_t>(nc[2]) + 1), 0);
+    auto at = [&](int x, int y, int z) -> long long& { return sat[(static_cast<size_t>(z) * sy + y) * sx + x]; };
+    for (int z = 1; z <= nc[2]; ++z) {
+        for (int y = 1; y <= nc[1]; ++y) {
+            for (int x = 1; x <= nc[0]; ++x) {
+                at(x, y, z) = static_cast<long long>(bc[(static_cast<size_t>(z - 1) * nc[1] + (y - 1)) * nc[0] + (x - 1)]) +
+                              at(x - 1, y, z) + at(x, y - 1, z) + at(x, y, z - 1) - at(x - 1, y - 1, z) -
+                              at(x - 1, y, z - 1) - at(x, y - 1, z - 1) + at(x - 1, y - 1, z - 1);
+            }
+        }
+    }
+    long long best = -1;
+    int bw[3] = {0, 0, 0};
+    for (int z = 0; z + wc[2] <= nc[2]; ++z) {
+        for (int y = 0; y + wc[1] <= nc[1]; ++y) {
+            for (int x = 0; x + wc[0] <= nc[0]; ++x) {
+                const int X = x + wc[0], Y = y + wc[1], Z = z + wc[2];
+                const long long s = at(X, Y, Z) - at(x, Y, Z) - at(X, y, Z) - at(X, Y, z) + at(x, y, Z) +
+                                    at(x, Y, z) + at(X, y, z) - at(x, y, z);
+                if (s > best) {
+                    best = s;
+                    bw[0] = x;
+                    bw[1] = y;
+                    bw[2] = z;
+                }
+            }
+        }
+    }
+    if (best <= 0) {
+        out.note = "no bright voxels";
+        return 0;
+    }
+    double cw = 0.0, cs[3] = {0.0, 0.0, 0.0};
+    for (int z = bw[2]; z < bw[2] + wc[2]; ++z) {
+        for (int y = bw[1]; y < bw[1] + wc[1]; ++y) {
+            for (int x = bw[0]; x < bw[0] + wc[0]; ++x) {
+                const double w = bc[(static_cast<size_t>(z) * nc[1] + y) * nc[0] + x];
+                cw += w;
+                cs[0] += w * (x + 0.5);
+                cs[1] += w * (y + 0.5);
+                cs[2] += w * (z + 0.5);
+            }
+        }
+    }
+    std::vector<int> starts[3];
+    for (int c = 0; c < 3; ++c) {
+        starts[c].push_back(clampStart(c, cs[c] / cw * CELL - 0.5 * P[c]));
+    }
+    m->timing.brightS += nowSeconds() - br0;
+
+    // 2. Rounds: run the tiles, find the teeth (specks dropped), and lay the
+    //    tiles out again over the teeth plus the margin wherever the teeth come
+    //    closer than that to the tiles' faces. Tiles already run are reused.
+    const int upT = mi.labelUpperTeeth, loT = mi.labelLowerTeeth;
+    const double voxMm3 = g.voxelMm3();
+    const long long speckVox = static_cast<long long>(std::ceil(20.0 / voxMm3));
+    int margin[3];
+    for (int c = 0; c < 3; ++c) {
+        margin[c] = static_cast<int>(std::ceil(opt.centredMarginMm / g.step[c]));
+    }
+    // Up to kSearch moves while looking for the teeth, then up to 4 rounds of
+    // laying the tiles over them.
+    constexpr int kSearch = 3, kRounds = kSearch + 4;
+    const long long acceptVox =
+        static_cast<long long>(std::ceil(std::min(opt.seedMm3, opt.centredAcceptMm3) / voxMm3));
+    bool found = false;
+    int searches = 0;
+    const int run0 = m->timing.tilesRun;
+    TileCache cache;
+    BoxLogits box;
+    std::vector<uint8_t> lab;
+    for (int round = 0; round < kRounds; ++round) {
+        std::vector<std::array<int, 3>> tiles;
+        for (int tz : starts[2]) {
+            for (int ty : starts[1]) {
+                for (int tx : starts[0]) {
+                    tiles.push_back({tx, ty, tz});
+                }
+            }
+        }
+        const Progress inner = [&](double f, const std::string& s) {
+            return !progress || progress(std::min(1.0, (round + f) / 3.0), s);
+        };
+        if (!computeTiles(vol, g, tiles, box, inner, cancel, error, &cache)) {
+            return -1;
+        }
+        const int bn[3] = {box.dim(0), box.dim(1), box.dim(2)};
+        const size_t V = box.voxels();
+        lab.assign(V, 0);
+        std::vector<uint8_t> teeth(V, 0);
+#pragma omp parallel for schedule(static)
+        for (long long v = 0; v < static_cast<long long>(V); ++v) {
+            int b = 0;
+            float bv = box.logits[static_cast<size_t>(v)];
+            for (int ch = 1; ch < C; ++ch) {
+                const float x = box.logits[static_cast<size_t>(ch) * V + static_cast<size_t>(v)];
+                if (x > bv) {
+                    bv = x;
+                    b = ch;
+                }
+            }
+            lab[static_cast<size_t>(v)] = static_cast<uint8_t>(b);
+            teeth[static_cast<size_t>(v)] = (b == upT || b == loT) ? 1 : 0;
+        }
+        std::vector<int32_t> comp;
+        std::vector<int64_t> sizes;
+        vol::components6(teeth, bn, comp, sizes);
+        long long kept = 0;
+        int tlo[3] = {g.S[0], g.S[1], g.S[2]}, thi[3] = {-1, -1, -1};
+        for (int z = 0; z < bn[2]; ++z) {
+            for (int y = 0; y < bn[1]; ++y) {
+                for (int x = 0; x < bn[0]; ++x) {
+                    const int32_t k = comp[(static_cast<size_t>(z) * bn[1] + y) * bn[0] + x];
+                    if (k <= 0 || sizes[static_cast<size_t>(k)] < speckVox) {
+                        continue;
+                    }
+                    ++kept;
+                    const int o[3] = {x + box.lo[0], y + box.lo[1], z + box.lo[2]};
+                    for (int c = 0; c < 3; ++c) {
+                        tlo[c] = std::min(tlo[c], o[c]);
+                        thi[c] = std::max(thi[c], o[c]);
+                    }
+                }
+            }
+        }
+        // Still looking for the teeth: a tile with at least acceptVox of them
+        // is the start. Otherwise the next tile moves towards them: onto the
+        // teeth it found, else to the bottom of the upper skull (the teeth hang
+        // from it; the densest voxels of a large scan are often the skull
+        // base) or to the top of the mandible (the teeth sit on it).
+        if (!found) {
+            if (kept >= acceptVox) {
+                found = true;
+            } else {
+                std::ostringstream s;
+                s << std::fixed << std::setprecision(1) << "search tile " << searches + 1 << " held "
+                  << kept * voxMm3 / 1000.0 << " cm3 of teeth";
+                if (searches >= kSearch) {
+                    out.note = s.str() + ", search ended";
+                    return 0;
+                }
+                double cen[3] = {0.0, 0.0, 0.0};
+                if (kept > 0) {
+                    for (int c = 0; c < 3; ++c) {
+                        cen[c] = 0.5 * (tlo[c] + thi[c]);
+                    }
+                } else {
+                    long long n1 = 0, n2 = 0;
+                    int z1 = 1 << 30, z2 = -1;
+                    for (int z = 0; z < bn[2]; ++z) {
+                        for (size_t v = static_cast<size_t>(z) * bn[1] * bn[0], e = v + static_cast<size_t>(bn[1]) * bn[0];
+                             v < e; ++v) {
+                            if (lab[v] == mi.labelUpperSkull) {
+                                ++n1;
+                                z1 = std::min(z1, z + box.lo[2]);
+                            } else if (lab[v] == mi.labelMandible) {
+                                ++n2;
+                                z2 = std::max(z2, z + box.lo[2]);
+                            }
+                        }
+                    }
+                    const long long minBone = static_cast<long long>(std::ceil(5000.0 / voxMm3));
+                    const int lbl = n1 >= minBone ? mi.labelUpperSkull : (n2 >= minBone ? mi.labelMandible : -1);
+                    if (lbl < 0) {
+                        out.note = s.str() + " and no jaw bone";
+                        return 0;
+                    }
+                    // The bone's lowest (upper skull) or highest (mandible) 15 mm.
+                    const int zref = lbl == mi.labelUpperSkull ? z1 : z2;
+                    const int band = static_cast<int>(std::ceil(15.0 / g.step[2]));
+                    double w = 0.0;
+                    for (int z = 0; z < bn[2]; ++z) {
+                        if (std::abs(z + box.lo[2] - zref) > band) {
+                            continue;
+                        }
+                        for (int y = 0; y < bn[1]; ++y) {
+                            for (int x = 0; x < bn[0]; ++x) {
+                                if (lab[(static_cast<size_t>(z) * bn[1] + y) * bn[0] + x] == lbl) {
+                                    cen[0] += x + box.lo[0];
+                                    cen[1] += y + box.lo[1];
+                                    w += 1.0;
+                                }
+                            }
+                        }
+                    }
+                    cen[0] /= std::max(1.0, w);
+                    cen[1] /= std::max(1.0, w);
+                    cen[2] = zref;
+                }
+                bool moved = false;
+                for (int c = 0; c < 3; ++c) {
+                    const std::vector<int> ns{clampStart(c, cen[c] - 0.5 * P[c])};
+                    moved = moved || ns != starts[c];
+                    starts[c] = ns;
+                }
+                if (!moved) {
+                    out.note = s.str() + ", search stopped at the scan's edge";
+                    return 0;
+                }
+                ++searches;
+                continue;
+            }
+        }
+        bool changed = false;
+        for (int c = 0; c < 3 && round + 1 < kRounds; ++c) {
+            const int S = g.S[c];
+            if (S <= P[c]) {
+                continue;  // one tile spans this axis
+            }
+            const int ulo = std::max(0, starts[c].front()), uhi = std::min(S, starts[c].back() + P[c]);
+            const int elo = std::max(0, tlo[c] - margin[c]), ehi = std::min(S, thi[c] + 1 + margin[c]);
+            if (elo >= ulo && ehi <= uhi) {
+                continue;
+            }
+            const int ext = ehi - elo;
+            const int n = ext <= P[c] ? 1 : 1 + static_cast<int>(std::ceil((ext - P[c]) / (0.75 * P[c])));
+            std::vector<int> ns;
+            for (int k = 0; k < n; ++k) {
+                ns.push_back(clampStart(c, n == 1 ? 0.5 * (elo + ehi) - 0.5 * P[c]
+                                                  : elo + k * static_cast<double>(ext - P[c]) / (n - 1)));
+            }
+            std::sort(ns.begin(), ns.end());
+            ns.erase(std::unique(ns.begin(), ns.end()), ns.end());
+            if (ns != starts[c]) {
+                starts[c] = ns;
+                changed = true;
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+
+    if (!found) {
+        out.note = "no teeth found";
+        return 0;
+    }
+
+    // 3. Label counts per main-grid cell, as the grid pass gives them.
+    for (int z = 0; z < box.dim(2); ++z) {
+        const size_t cz = static_cast<size_t>(cellOf[2][static_cast<size_t>(z + box.lo[2])]);
+        for (int y = 0; y < box.dim(1); ++y) {
+            const size_t cy = static_cast<size_t>(cellOf[1][static_cast<size_t>(y + box.lo[1])]);
+            for (int x = 0; x < box.dim(0); ++x) {
+                const int l = lab[(static_cast<size_t>(z) * box.dim(1) + y) * box.dim(0) + x];
+                if (l >= 1 && l <= 4) {
+                    const size_t cell =
+                        (cz * out.n[1] + cy) * out.n[0] + static_cast<size_t>(cellOf[0][static_cast<size_t>(x + box.lo[0])]);
+                    ++out.counts[l][cell];
+                }
+            }
+        }
+    }
+    out.centred = true;
+    out.tilesRun = m->timing.tilesRun - run0;
+    return 1;
 }
 
 }  // namespace ImageRegistration
